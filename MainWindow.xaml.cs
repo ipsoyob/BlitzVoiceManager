@@ -73,6 +73,7 @@ namespace BlitzVoiceManager
             Directory.CreateDirectory(_officialDir);
             Directory.CreateDirectory(_customDir);
 
+            EnsureOriginalBackup();
             BuildUI();
             LoadConfig();
             AutoDetectGamePath();
@@ -181,6 +182,7 @@ namespace BlitzVoiceManager
                     InstallButton.Content = $"УСТАНОВИТЬ: {item.Name.ToUpper()}";
                     InstallButton.IsEnabled = true;
                     DeleteButton.ToolTip = item.IsOfficial ? "Официальный пак (защищён от удаления)" : "Удалить пользовательский мод";
+                    DeleteButton.Opacity = item.IsOfficial ? 0.35 : 1.0;
                 }
             };
             Grid.SetRow(ProfilesListBox, 1);
@@ -272,7 +274,7 @@ namespace BlitzVoiceManager
             var footerGrid = new Grid();
             StatusLogText = new TextBlock { Text = "Готов к работе. Выбери озвучку из списка слева.", Foreground = BrushFromHex("#9CA3AF"), FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
             var tgLink = new TextBlock { Text = "t.me/putin_blitz", Foreground = BrushFromHex("#6B7280"), FontSize = 12, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center, Cursor = Cursors.Hand };
-            tgLink.MouseLeftButtonDown += (_, _) => Process.Start(new ProcessStartInfo("https://t.me") { UseShellExecute = true });
+            tgLink.MouseLeftButtonDown += (_, _) => Process.Start(new ProcessStartInfo("https://t.me/putin_blitz") { UseShellExecute = true });
             footerGrid.Children.Add(StatusLogText);
             footerGrid.Children.Add(tgLink);
             footer.Child = footerGrid;
@@ -334,7 +336,7 @@ namespace BlitzVoiceManager
 
             var ghBtn = MakeButton("Открыть GitHub", true, (_, _) =>
             {
-                Process.Start(new ProcessStartInfo("https://github.com/ipsoyob/blitz-voice-packs") { UseShellExecute = true });
+                Process.Start(new ProcessStartInfo("https://github.com/ipsoyob/BlitzVoiceManager") { UseShellExecute = true });
                 win.Close();
             });
             var okBtn = MakeButton("Закрыть", false, (_, _) => win.Close());
@@ -367,7 +369,6 @@ namespace BlitzVoiceManager
             if (!string.IsNullOrEmpty(_config.GameDataPath) && Directory.Exists(_config.GameDataPath))
             {
                 GamePathText.Text = _config.GameDataPath;
-                EnsureOriginalBackup();
                 return;
             }
 
@@ -422,29 +423,25 @@ namespace BlitzVoiceManager
 
         private void EnsureOriginalBackup()
         {
-            if (HasBackup() || string.IsNullOrEmpty(_config.GameDataPath)) return;
-            string wwiseDir = Path.Combine(_config.GameDataPath, "WwiseSound");
-            if (!Directory.Exists(wwiseDir)) return;
+            var assembly = System.Reflection.Assembly.GetExecutingAssembly();
 
-            var gameFiles = Directory.GetFiles(wwiseDir, "voiceover_crew.bnk.dvpl", SearchOption.AllDirectories);
-            if (gameFiles.Length == 0) return;
-
-            var gameSig = GetFileSignature(gameFiles[0]);
-            foreach (var item in GetAllProfiles())
+            void ExtractStockResource(string resourceName, string targetRelativePath)
             {
-                if (item.FileSizeBytes == gameSig.Size && item.Sha256 == gameSig.Hash)
-                    return;
+                string destPath = Path.Combine(_backupDir, targetRelativePath);
+                if (File.Exists(destPath) && new FileInfo(destPath).Length > 0) return;
+
+                using var stream = assembly.GetManifestResourceStream(resourceName);
+                if (stream == null) return;
+
+                Directory.CreateDirectory(Path.GetDirectoryName(destPath)!);
+                using var fs = File.Create(destPath);
+                stream.CopyTo(fs);
             }
 
-            foreach (var file in gameFiles)
-            {
-                string relPath = Path.GetRelativePath(wwiseDir, file);
-                string dest = Path.Combine(_backupDir, relPath);
-                Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
-                File.Copy(file, dest, true);
-            }
-            SetLog("Создан автоматический бэкап оригинальной озвучки.");
+            ExtractStockResource("Stock.ru.voiceover_crew.bnk.dvpl", Path.Combine("ru", "voiceover_crew.bnk.dvpl"));
+            ExtractStockResource("Stock.ru_old.voiceover_crew.bnk.dvpl", Path.Combine("common", "ru_old", "voiceover_crew.bnk.dvpl"));
         }
+
 
         private List<VoiceProfileItem> GetAllProfiles()
         {
@@ -488,7 +485,7 @@ namespace BlitzVoiceManager
             {
                 InstallButton.Content = "ДОБАВЬТЕ ОЗВУЧКУ В СПИСОК";
                 InstallButton.IsEnabled = false;
-                DeleteButton.IsEnabled = false;
+                DeleteButton.Opacity = 0.35;
             }
         }
                 private async void SyncGitHub_Click(object sender, RoutedEventArgs e)
@@ -533,6 +530,7 @@ namespace BlitzVoiceManager
                 }
 
                 RefreshProfilesList();
+                UpdateStatusUI();
                 SetLog(added > 0
                     ? $"Готово! Загружено новых паков: {added} (уже было: {skipped})."
                     : $"У вас уже установлены все актуальные паки ({skipped}).");
@@ -628,8 +626,10 @@ namespace BlitzVoiceManager
                 _config.ActiveProfile = selected.Name;
                 SaveConfig();
                 UpdateStatusUI();
+                InstallButton.Content = $"УСТАНОВЛЕНО: {selected.Name.ToUpper()}";
             }
         }
+
 
         private void RestoreOriginal_Click(object sender, RoutedEventArgs e)
         {
@@ -643,8 +643,11 @@ namespace BlitzVoiceManager
                 _config.ActiveProfile = "Оригинальная озвучка";
                 SaveConfig();
                 UpdateStatusUI();
+                if (ProfilesListBox.SelectedItem is VoiceProfileItem selected)
+                    InstallButton.Content = $"УСТАНОВИТЬ: {selected.Name.ToUpper()}";
             }
         }
+
 
         private bool ApplyVoiceFiles(string sourceRoot, string displayName)
         {
@@ -738,11 +741,11 @@ namespace BlitzVoiceManager
             {
                 string wwiseDir = Path.Combine(_config.GameDataPath, "WwiseSound");
                 string? activeGameFile = new[]
-                {
-                    Path.Combine(wwiseDir, "ru", "voiceover_crew.bnk.dvpl"),
+                    {
                     Path.Combine(wwiseDir, "common", "ru", "voiceover_crew.bnk.dvpl"),
+                    Path.Combine(wwiseDir, "ru", "voiceover_crew.bnk.dvpl"),
                     Path.Combine(wwiseDir, "common", "ru_old", "voiceover_crew.bnk.dvpl")
-                }.FirstOrDefault(File.Exists);
+                    }.FirstOrDefault(File.Exists);
 
                 if (activeGameFile != null)
                 {

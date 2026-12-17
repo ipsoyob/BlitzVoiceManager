@@ -8,4 +8,9 @@
     <UseWPF>true</UseWPF>
   </PropertyGroup>
 
+  <ItemGroup>
+    <EmbeddedResource Include="StockAssets\ru\voiceover_crew.bnk.dvpl" LogicalName="Stock.ru.voiceover_crew.bnk.dvpl" />
+    <EmbeddedResource Include="StockAssets\common\ru_old\voiceover_crew.bnk.dvpl" LogicalName="Stock.ru_old.voiceover_crew.bnk.dvpl" />
+  </ItemGroup>
+
 </Project>
