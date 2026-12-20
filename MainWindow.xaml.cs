@@ -20,6 +20,7 @@ namespace BlitzVoiceManager
     {
         public string GameDataPath { get; set; } = "";
         public string ActiveProfile { get; set; } = "Оригинальная озвучка";
+        public List<string> Favorites { get; set; } = new();
     }
 
     public class VoiceProfileItem
@@ -29,6 +30,7 @@ namespace BlitzVoiceManager
         public bool IsOfficial { get; set; }
         public long FileSizeBytes { get; set; }
         public string Sha256 { get; set; } = "";
+        public string PreviewUrl { get; set; } = "";
         public override string ToString() => IsOfficial ? $"★  {Name}" : Name;
     }
 
@@ -36,12 +38,26 @@ namespace BlitzVoiceManager
     {
         public string name { get; set; } = "";
         public string url { get; set; } = "";
+        public string preview_url { get; set; } = "";
     }
+
+    public class RemoteAppVersion
+    {
+        public string version { get; set; } = "";
+        public string exe_url { get; set; } = "";
+    }
+
 
     public partial class MainWindow : Window
     {
         private const string ManifestUrl = "https://github.com/ipsoyob/blitz-voice-packs/raw/main/packs.json";
         private static readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(25) };
+
+        private const string AppVersion = "1.1";
+        private const string AppVersionUrl = "https://github.com/ipsoyob/blitz-voice-packs/raw/refs/heads/main/app_version.json";
+
+        private Button UpdateAppBtn = null!;
+        private string? _remoteExeUrl;
 
         private readonly string _baseDir = AppDomain.CurrentDomain.BaseDirectory;
         private readonly string _profilesRoot;
@@ -58,6 +74,13 @@ namespace BlitzVoiceManager
         private TextBlock StatusLogText = null!;
         private Button InstallButton = null!;
         private Button DeleteButton = null!;
+        private Button SyncButton = null!;
+
+        private readonly string _previewsDir;
+        private readonly Dictionary<string, string> _previewUrls = new(StringComparer.OrdinalIgnoreCase);
+        private readonly MediaPlayer _player = new();
+        private Button? _activePlayBtn;
+        private string? _playingPackName;
 
         public MainWindow()
         {
@@ -73,12 +96,20 @@ namespace BlitzVoiceManager
             Directory.CreateDirectory(_officialDir);
             Directory.CreateDirectory(_customDir);
 
+            _previewsDir = Path.Combine(_profilesRoot, "_Previews");
+            Directory.CreateDirectory(_previewsDir);
+            _player.MediaEnded += (_, _) => StopPreview();
+
+
             EnsureOriginalBackup();
             BuildUI();
             LoadConfig();
             AutoDetectGamePath();
             RefreshProfilesList();
             UpdateStatusUI();
+            _ = CheckForNewPacksAsync();
+            _ = CheckForAppUpdateAsync();
+
         }
 
         private static SolidColorBrush BrushFromHex(string hex) =>
@@ -138,6 +169,26 @@ namespace BlitzVoiceManager
             titleStack.Children.Add(new TextBlock { Text = "⚡ BLITZ VOICE MANAGER", Foreground = BrushFromHex("#F3F4F6"), FontWeight = FontWeights.Bold, FontSize = 14 });
             titleStack.Children.Add(new TextBlock { Text = "by @putin_blitz", Foreground = BrushFromHex("#6B7280"), FontSize = 12, Margin = new Thickness(10, 2, 0, 0) });
 
+            UpdateAppBtn = new Button
+            {
+                Content = "↑ Доступна обнова",
+                Visibility = Visibility.Collapsed,
+                Background = BrushFromHex("#33FF8C00"),
+                BorderBrush = BrushFromHex("#FF8C00"),
+                BorderThickness = new Thickness(1),
+                Foreground = BrushFromHex("#FF9E2C"),
+                FontSize = 11,
+                FontWeight = FontWeights.Bold,
+                Padding = new Thickness(8, 2, 8, 2),
+                Margin = new Thickness(12, 0, 0, 0),
+                Cursor = Cursors.Hand,
+                ToolTip = "Скачать и установить обновление с сохранением всех настроек и паков"
+            };
+            UpdateAppBtn.Click += UpdateApp_Click;
+            titleStack.Children.Add(UpdateAppBtn);
+
+
+
             var winBtns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
             var infoBtn = new Button { Content = "?", Width = 32, Height = 28, Background = Brushes.Transparent, Foreground = BrushFromHex("#9CA3AF"), FontWeight = FontWeights.Bold, BorderThickness = new Thickness(0), Cursor = Cursors.Hand, ToolTip = "О программе и исходный код" };
             infoBtn.Click += About_Click;
@@ -167,8 +218,8 @@ namespace BlitzVoiceManager
             leftGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
             var libHeader = new Grid { Margin = new Thickness(2, 0, 0, 10) };
-            libHeader.Children.Add(new TextBlock { Text = "БИБЛИОТЕКА ОЗВУЧЕК (★ ОФИЦ.)", Foreground = BrushFromHex("#9CA3AF"), FontWeight = FontWeights.Bold, FontSize = 11, VerticalAlignment = VerticalAlignment.Center });
-            var openDirBtn = new Button { Content = "📁", HorizontalAlignment = HorizontalAlignment.Right, Background = Brushes.Transparent, BorderThickness = new Thickness(0), Foreground = BrushFromHex("#9CA3AF"), Cursor = Cursors.Hand, ToolTip = "Открыть папку Profiles" };
+            libHeader.Children.Add(new TextBlock { Text = "БИБЛИОТЕКА ОЗВУЧЕК", Foreground = BrushFromHex("#9CA3AF"), FontWeight = FontWeights.Bold, FontSize = 11, VerticalAlignment = VerticalAlignment.Center });
+            var openDirBtn = new Button { Content = "Папка", HorizontalAlignment = HorizontalAlignment.Right, Background = Brushes.Transparent, BorderThickness = new Thickness(0), Foreground = BrushFromHex("#6B7280"), FontSize = 11, Cursor = Cursors.Hand, ToolTip = "Открыть папку Profiles" };
             openDirBtn.Click += (_, _) => Process.Start(new ProcessStartInfo(_profilesRoot) { UseShellExecute = true });
             libHeader.Children.Add(openDirBtn);
             Grid.SetRow(libHeader, 0);
@@ -177,7 +228,7 @@ namespace BlitzVoiceManager
             ProfilesListBox = new ListBox { Background = Brushes.Transparent, BorderThickness = new Thickness(0), Foreground = BrushFromHex("#F3F4F6"), FontSize = 14 };
             ProfilesListBox.SelectionChanged += (_, _) =>
             {
-                if (ProfilesListBox.SelectedItem is VoiceProfileItem item)
+                if ((ProfilesListBox.SelectedItem as ListBoxItem)?.Tag is VoiceProfileItem item)
                 {
                     InstallButton.Content = $"УСТАНОВИТЬ: {item.Name.ToUpper()}";
                     InstallButton.IsEnabled = true;
@@ -189,17 +240,17 @@ namespace BlitzVoiceManager
             leftGrid.Children.Add(ProfilesListBox);
 
             var bottomLeftStack = new StackPanel { Margin = new Thickness(0, 10, 0, 0) };
-            var syncBtn = MakeButton("🔄 Обновить паки с GitHub", false, SyncGitHub_Click);
-            syncBtn.Margin = new Thickness(0, 0, 0, 8);
-            bottomLeftStack.Children.Add(syncBtn);
+            SyncButton = MakeButton("↻ Обновить паки с GitHub", false, SyncGitHub_Click);
+            SyncButton.Margin = new Thickness(0, 0, 0, 8);
+            bottomLeftStack.Children.Add(SyncButton);
 
             var bottomLeftBtns = new Grid();
             bottomLeftBtns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             bottomLeftBtns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
-            bottomLeftBtns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(52) });
+            bottomLeftBtns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(46) });
 
             var addZipBtn = MakeButton("+ Добавить свой мод (.zip)", false, AddZip_Click);
-            DeleteButton = MakeButton("🗑", false, DeleteProfile_Click);
+            DeleteButton = MakeButton("✕", false, DeleteProfile_Click);
             Grid.SetColumn(addZipBtn, 0);
             Grid.SetColumn(DeleteButton, 2);
             bottomLeftBtns.Children.Add(addZipBtn);
@@ -251,19 +302,24 @@ namespace BlitzVoiceManager
             statusCard.Child = statusStack;
             Grid.SetRow(statusCard, 2);
             rightGrid.Children.Add(statusCard);
-
+            
             var actionCard = new Border { Background = BrushFromHex("#1A1D24"), BorderBrush = BrushFromHex("#2A2F3A"), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(10), Padding = new Thickness(16) };
             var actionStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             InstallButton = MakeButton("УСТАНОВИТЬ ВЫБРАННУЮ ОЗВУЧКУ", true, InstallMod_Click);
             InstallButton.Height = 46;
             var restoreBtn = MakeButton("↺ Вернуть оригинальную озвучку (Сток)", false, RestoreOriginal_Click);
-            restoreBtn.Height = 40;
-            restoreBtn.Margin = new Thickness(0, 10, 0, 0);
+            restoreBtn.Height = 38;
+            restoreBtn.Margin = new Thickness(0, 8, 0, 0);
+            var launchBtn = MakeButton("▶ Запустить Tanks Blitz", false, LaunchGame_Click);
+            launchBtn.Height = 38;
+            launchBtn.Margin = new Thickness(0, 8, 0, 0);
             actionStack.Children.Add(InstallButton);
             actionStack.Children.Add(restoreBtn);
+            actionStack.Children.Add(launchBtn);
             actionCard.Child = actionStack;
             Grid.SetRow(actionCard, 4);
             rightGrid.Children.Add(actionCard);
+
 
             Grid.SetColumn(rightGrid, 2);
             body.Children.Add(rightGrid);
@@ -318,10 +374,10 @@ namespace BlitzVoiceManager
 
             stack.Children.Add(new TextBlock
             {
-                Text = "Версия 1.0 • Автор: @putin_blitz\n\n" +
+                Text = "Версия 1.1 • Автор: @putin_blitz\n\n" +
                        "• Хранит оригинальную озвучку для отката в один клик.\n" +
                        "• Сверяет файлы по размеру и SHA-256 без лишней перезаписи.\n" +
-                       "• Скачивает новые официальные паки напрямую с GitHub.",
+                       "• Проверяет обновы в фоне и скачивает новые паки напрямую с GitHub.",
                 Foreground = BrushFromHex("#E5E7EB"),
                 FontSize = 13,
                 TextWrapping = TextWrapping.Wrap,
@@ -366,22 +422,106 @@ namespace BlitzVoiceManager
 
         private void AutoDetectGamePath()
         {
-            if (!string.IsNullOrEmpty(_config.GameDataPath) && Directory.Exists(_config.GameDataPath))
+            if (!string.IsNullOrEmpty(_config.GameDataPath) && Directory.Exists(Path.Combine(_config.GameDataPath, "WwiseSound")))
             {
                 GamePathText.Text = _config.GameDataPath;
                 return;
             }
 
-            string[] candidates =
+            var candidates = new List<string>();
+
+            // 1. Поиск в реестре Windows (Lesta Game Center, Wargaming, Steam и Uninstall-разделы)
+            string[] regRoots =
             {
-                @"C:\Games\Tanks Blitz\Data",
-                @"D:\Games\Tanks Blitz\Data",
-                @"E:\Games\Tanks Blitz\Data",
-                @"C:\Program Files (x86)\Steam\steamapps\common\World of Tanks Blitz\Data",
-                @"D:\SteamLibrary\steamapps\common\World of Tanks Blitz\Data"
+                @"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall",
+                @"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall"
             };
 
-            foreach (var path in candidates)
+            foreach (var rootPath in regRoots)
+            {
+                foreach (var hive in new[] { Registry.LocalMachine, Registry.CurrentUser })
+                {
+                    try
+                    {
+                        using var rootKey = hive.OpenSubKey(rootPath);
+                        if (rootKey == null) continue;
+
+                        foreach (var subName in rootKey.GetSubKeyNames())
+                        {
+                            using var subKey = rootKey.OpenSubKey(subName);
+                            string? displayName = subKey?.GetValue("DisplayName")?.ToString();
+                            string? installLoc = subKey?.GetValue("InstallLocation")?.ToString();
+
+                            if (!string.IsNullOrEmpty(installLoc) &&
+                                !string.IsNullOrEmpty(displayName) &&
+                                (displayName.Contains("Tanks Blitz", StringComparison.OrdinalIgnoreCase) ||
+                                 displayName.Contains("World of Tanks Blitz", StringComparison.OrdinalIgnoreCase)))
+                            {
+                                candidates.Add(Path.Combine(installLoc.Trim('"'), "Data"));
+                            }
+                        }
+                    }
+                    catch { }
+                }
+            }
+
+            // 2. Поиск всех библиотек Steam через реестр и libraryfolders.vdf
+            try
+            {
+                string? steamPath = Registry.GetValue(@"HKEY_CURRENT_USER\Software\Valve\Steam", "SteamPath", null)?.ToString()
+                                 ?? Registry.GetValue(@"HKEY_LOCAL_MACHINE\SOFTWARE\WOW6432Node\Valve\Steam", "InstallPath", null)?.ToString();
+
+                if (!string.IsNullOrEmpty(steamPath))
+                {
+                    steamPath = steamPath.Replace('/', '\\');
+                    candidates.Add(Path.Combine(steamPath, @"steamapps\common\Tanks Blitz\Data"));
+                    candidates.Add(Path.Combine(steamPath, @"steamapps\common\World of Tanks Blitz\Data"));
+
+                    string vdfPath = Path.Combine(steamPath, @"steamapps\libraryfolders.vdf");
+                    if (File.Exists(vdfPath))
+                    {
+                        foreach (var line in File.ReadAllLines(vdfPath))
+                        {
+                            if (!line.Contains("\"path\"")) continue;
+                            var parts = line.Split('"');
+                            if (parts.Length >= 4)
+                            {
+                                string libRoot = parts[3].Replace(@"\\", @"\");
+                                candidates.Add(Path.Combine(libRoot, @"steamapps\common\Tanks Blitz\Data"));
+                                candidates.Add(Path.Combine(libRoot, @"steamapps\common\World of Tanks Blitz\Data"));
+                            }
+                        }
+                    }
+                }
+            }
+            catch { }
+
+            // 3. Проверка стандартных путей по всем логическим дискам (C:, D:, E:, F: и т.д.)
+            string[] relativeFolders =
+            {
+                @"Games\Tanks Blitz\Data",
+                @"Games\Tanks_Blitz\Data",
+                @"Tanks Blitz\Data",
+                @"Tanks_Blitz\Data",
+                @"Games\World of Tanks Blitz\Data",
+                @"World of Tanks Blitz\Data",
+                @"Program Files (x86)\Steam\steamapps\common\Tanks Blitz\Data",
+                @"Program Files (x86)\Steam\steamapps\common\World of Tanks Blitz\Data",
+                @"SteamLibrary\steamapps\common\Tanks Blitz\Data",
+                @"SteamLibrary\steamapps\common\World of Tanks Blitz\Data"
+            };
+
+            foreach (var drive in DriveInfo.GetDrives().Where(d => d.IsReady && d.DriveType == DriveType.Fixed))
+            {
+                foreach (var rel in relativeFolders)
+                {
+                    candidates.Add(Path.Combine(drive.RootDirectory.FullName, rel));
+                }
+            }
+
+            // Проверяем всех кандидатов и берём первого валидного
+            // Проверяем всех кандидатов и берём первого валидного
+            foreach (var path in candidates.Distinct(StringComparer.OrdinalIgnoreCase))
             {
                 if (Directory.Exists(Path.Combine(path, "WwiseSound")))
                 {
@@ -392,8 +532,52 @@ namespace BlitzVoiceManager
                     return;
                 }
             }
+
+            // 4. Поиск на глубину до 2 папок на каждом диске (найдёт даже в D:\пенис\Tanks_Blitz)
+            string[] targetExes = { "tanksblitz.exe", "wotblitz.exe" };
+            foreach (var drive in DriveInfo.GetDrives().Where(d => d.IsReady && d.DriveType == DriveType.Fixed))
+            {
+                try
+                {
+                    foreach (var dir1 in Directory.GetDirectories(drive.RootDirectory.FullName))
+                    {
+                        if (TryMatchGameRoot(dir1, targetExes)) return;
+                        try
+                        {
+                            foreach (var dir2 in Directory.GetDirectories(dir1))
+                            {
+                                if (TryMatchGameRoot(dir2, targetExes)) return;
+                            }
+                        }
+                        catch { }
+                    }
+                }
+                catch { }
+            }
         }
-                private void SelectGameFolder_Click(object sender, RoutedEventArgs e)
+
+        private bool TryMatchGameRoot(string folder, string[] targetExes)
+        {
+            foreach (var exe in targetExes)
+            {
+                if (File.Exists(Path.Combine(folder, exe)))
+                {
+                    string dataPath = Path.Combine(folder, "Data");
+                    if (Directory.Exists(Path.Combine(dataPath, "WwiseSound")))
+                    {
+                        _config.GameDataPath = dataPath;
+                        GamePathText.Text = dataPath;
+                        SaveConfig();
+                        EnsureOriginalBackup();
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+
+        private void SelectGameFolder_Click(object sender, RoutedEventArgs e)
         {
             var dialog = new OpenFolderDialog { Title = "Выбери папку игры Tanks Blitz (или папку Data)" };
             if (dialog.ShowDialog() == true)
@@ -466,19 +650,128 @@ namespace BlitzVoiceManager
             }
             ScanFolder(_officialDir, true);
             ScanFolder(_customDir, false);
-            return list;
+
+            return list
+                .OrderByDescending(p => _config.Favorites.Contains(p.Name))
+                .ThenByDescending(p => p.IsOfficial)
+                .ThenBy(p => p.Name)
+                .ToList();
         }
 
         private void RefreshProfilesList(string? selectName = null)
         {
+            string? prevSelected = selectName ?? ((ProfilesListBox.SelectedItem as ListBoxItem)?.Tag is VoiceProfileItem cur ? cur.Name : null);
             ProfilesListBox.Items.Clear();
             var profiles = GetAllProfiles();
-            foreach (var p in profiles) ProfilesListBox.Items.Add(p);
 
-            if (profiles.Count > 0)
+            ListBoxItem? itemToSelect = null;
+
+            foreach (var p in profiles)
             {
-                var toSelect = profiles.FirstOrDefault(p => p.Name == selectName) ?? profiles[0];
-                ProfilesListBox.SelectedItem = toSelect;
+                bool isFav = _config.Favorites.Contains(p.Name);
+
+                var rowGrid = new Grid();
+                rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+                rowGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+                var badgeBorder = new Border
+                {
+                    Background = BrushFromHex(p.IsOfficial ? "#33FF8C00" : "#226B7280"),
+                    BorderBrush = BrushFromHex(p.IsOfficial ? "#FF8C00" : "#4B5563"),
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(4),
+                    Padding = new Thickness(5, 1, 5, 1),
+                    Margin = new Thickness(0, 0, 8, 0),
+                    VerticalAlignment = VerticalAlignment.Center
+                };
+                badgeBorder.Child = new TextBlock
+                {
+                    Text = p.IsOfficial ? "ОФИЦ" : "МОД",
+                    Foreground = BrushFromHex(p.IsOfficial ? "#FF9E2C" : "#9CA3AF"),
+                    FontSize = 9,
+                    FontWeight = FontWeights.Bold
+                };
+                Grid.SetColumn(badgeBorder, 0);
+
+                var titleText = new TextBlock
+                {
+                    Text = p.Name,
+                    Foreground = BrushFromHex("#F3F4F6"),
+                    FontSize = 13.5,
+                    FontWeight = FontWeights.Medium,
+                    VerticalAlignment = VerticalAlignment.Center,
+                    TextTrimming = TextTrimming.CharacterEllipsis
+                };
+                Grid.SetColumn(titleText, 1);
+
+                if (_previewUrls.ContainsKey(p.Name))
+                {
+                    bool isThisPlaying = _playingPackName == p.Name;
+                    var playBtn = new Button
+                    {
+                        Content = isThisPlaying ? "⏹" : "▶",
+                        Foreground = BrushFromHex(isThisPlaying ? "#FF8C00" : "#9CA3AF"),
+                        Background = Brushes.Transparent,
+                        BorderThickness = new Thickness(0),
+                        FontSize = 12,
+                        Padding = new Thickness(6, 0, 4, 0),
+                        Cursor = Cursors.Hand,
+                        ToolTip = "Послушать пример озвучки"
+                    };
+                    if (isThisPlaying) _activePlayBtn = playBtn;
+                    playBtn.Click += async (_, e) =>
+                    {
+                        e.Handled = true;
+                        await TogglePreviewAsync(p, playBtn);
+                    };
+                    Grid.SetColumn(playBtn, 2);
+                    rowGrid.Children.Add(playBtn);
+                }
+
+                var favBtn = new Button
+                {
+                    Content = isFav ? "♥" : "♡",
+                    Foreground = BrushFromHex(isFav ? "#FF8C00" : "#6B7280"),
+                    Background = Brushes.Transparent,
+                    BorderThickness = new Thickness(0),
+                    FontSize = 15,
+                    Padding = new Thickness(6, 0, 2, 0),
+                    Cursor = Cursors.Hand,
+                    ToolTip = isFav ? "Убрать из избранного" : "Добавить в избранное"
+                };
+                favBtn.Click += (_, e) =>
+                {
+                    e.Handled = true;
+                    if (_config.Favorites.Contains(p.Name))
+                        _config.Favorites.Remove(p.Name);
+                    else
+                        _config.Favorites.Add(p.Name);
+
+                    SaveConfig();
+                    RefreshProfilesList(p.Name);
+                };
+                Grid.SetColumn(favBtn, 3);
+
+                rowGrid.Children.Add(badgeBorder);
+                rowGrid.Children.Add(titleText);
+                rowGrid.Children.Add(favBtn);
+
+                var lbi = new ListBoxItem
+                {
+                    Content = rowGrid,
+                    Tag = p,
+                    HorizontalContentAlignment = HorizontalAlignment.Stretch
+                };
+
+                ProfilesListBox.Items.Add(lbi);
+                if (p.Name == prevSelected) itemToSelect = lbi;
+            }
+
+            if (ProfilesListBox.Items.Count > 0)
+            {
+                ProfilesListBox.SelectedItem = itemToSelect ?? ProfilesListBox.Items[0];
                 InstallButton.IsEnabled = true;
             }
             else
@@ -488,14 +781,55 @@ namespace BlitzVoiceManager
                 DeleteButton.Opacity = 0.35;
             }
         }
-                private async void SyncGitHub_Click(object sender, RoutedEventArgs e)
+
+        private async Task CheckForNewPacksAsync()
+        {
+            try
+            {
+                string json = await _http.GetStringAsync($"{ManifestUrl}?t={DateTimeOffset.UtcNow.ToUnixTimeSeconds()}");
+                var remotePacks = JsonSerializer.Deserialize<List<RemotePackInfo>>(json) ?? new();
+
+                int newCount = 0;
+                foreach (var pack in remotePacks)
+                {
+                    if (string.IsNullOrWhiteSpace(pack.name) || string.IsNullOrWhiteSpace(pack.url)) continue;
+                    string safeName = string.Concat(pack.name.Trim().Split(Path.GetInvalidFileNameChars()));
+                    if (!string.IsNullOrWhiteSpace(pack.preview_url))
+                        _previewUrls[safeName] = pack.preview_url.Trim();
+
+                    string destFile = Path.Combine(_officialDir, safeName, "voiceover_crew.bnk.dvpl");
+                    if (!File.Exists(destFile)) newCount++;
+                }
+
+                if (newCount > 0)
+                {
+                    SyncButton.Content = $"● Доступны новые паки ({newCount}) — Скачать";
+                    SyncButton.BorderBrush = BrushFromHex("#FF8C00");
+                    SyncButton.Foreground = BrushFromHex("#FF8C00");
+                    StatusLogText.Text = $"На GitHub вышли новые озвучки ({newCount} шт.)! Нажми кнопку слева, чтобы скачать.";
+                    StatusLogText.Foreground = BrushFromHex("#FF8C00");
+                }
+
+                RefreshProfilesList();
+            }
+            catch (HttpRequestException)
+            {
+                SetLog("Нет подключения к интернету (проверка новых паков пропущена).", true);
+            }
+            catch
+            {
+                SetLog("Нет подключения к интернету (проверка новых паков пропущена).", true);
+            }
+        }
+
+        private async void SyncGitHub_Click(object sender, RoutedEventArgs e)
         {
             if (sender is Button btn) btn.IsEnabled = false;
             SetLog("Проверяю новые озвучки на GitHub...");
 
             try
             {
-                string json = await _http.GetStringAsync(ManifestUrl);
+                string json = await _http.GetStringAsync($"{ManifestUrl}?t={DateTimeOffset.UtcNow.ToUnixTimeSeconds()}");
                 var remotePacks = JsonSerializer.Deserialize<List<RemotePackInfo>>(json) ?? new();
 
                 if (remotePacks.Count == 0)
@@ -512,6 +846,9 @@ namespace BlitzVoiceManager
                     if (string.IsNullOrWhiteSpace(pack.name) || string.IsNullOrWhiteSpace(pack.url)) continue;
 
                     string safeName = string.Concat(pack.name.Trim().Split(Path.GetInvalidFileNameChars()));
+                    if (!string.IsNullOrWhiteSpace(pack.preview_url))
+                    _previewUrls[safeName] = pack.preview_url.Trim();
+
                     string packDir = Path.Combine(_officialDir, safeName);
                     string destFile = Path.Combine(packDir, "voiceover_crew.bnk.dvpl");
 
@@ -534,6 +871,11 @@ namespace BlitzVoiceManager
                 SetLog(added > 0
                     ? $"Готово! Загружено новых паков: {added} (уже было: {skipped})."
                     : $"У вас уже установлены все актуальные паки ({skipped}).");
+                
+                SyncButton.Content = "↻ Обновить паки с GitHub";
+                SyncButton.BorderBrush = BrushFromHex("#353C4A");
+                SyncButton.Foreground = BrushFromHex("#F3F4F6");
+
             }
             catch (Exception ex)
             {
@@ -546,15 +888,36 @@ namespace BlitzVoiceManager
 
         }
 
+        private void Window_Drop(object sender, DragEventArgs e)
+        {
+            if (e.Data.GetDataPresent(DataFormats.FileDrop))
+            {
+                string[]? files = (string[]?)e.Data.GetData(DataFormats.FileDrop);
+                if (files == null) return;
+
+                foreach (var file in files)
+                {
+                    if (Path.GetExtension(file).Equals(".zip", StringComparison.OrdinalIgnoreCase))
+                        ImportZipFile(file);
+                    else
+                        SetLog("Поддерживаются только архивы .zip с озвучкой!", true);
+                }
+            }
+        }
+
         private void AddZip_Click(object sender, RoutedEventArgs e)
         {
             var dialog = new OpenFileDialog { Filter = "Архивы озвучки (*.zip)|*.zip", Title = "Выбери архив с озвучкой (.zip)" };
-            if (dialog.ShowDialog() != true) return;
+            if (dialog.ShowDialog() == true)
+                ImportZipFile(dialog.FileName);
+        }
 
+        private void ImportZipFile(string zipPath)
+        {
             string tempDir = Path.Combine(Path.GetTempPath(), "BlitzVoice_" + Guid.NewGuid().ToString("N"));
             try
             {
-                ZipFile.ExtractToDirectory(dialog.FileName, tempDir);
+                ZipFile.ExtractToDirectory(zipPath, tempDir);
                 var dvpl = Directory.GetFiles(tempDir, "voiceover_crew.bnk.dvpl", SearchOption.AllDirectories).FirstOrDefault();
                 if (dvpl == null)
                 {
@@ -583,12 +946,12 @@ namespace BlitzVoiceManager
                     return;
                 }
 
-                string profileName = Path.GetFileNameWithoutExtension(dialog.FileName);
+                string profileName = Path.GetFileNameWithoutExtension(zipPath);
                 string targetDir = Path.Combine(_customDir, profileName);
                 int counter = 2;
                 while (Directory.Exists(targetDir))
                 {
-                    profileName = $"{Path.GetFileNameWithoutExtension(dialog.FileName)} ({counter++})";
+                    profileName = $"{Path.GetFileNameWithoutExtension(zipPath)} ({counter++})";
                     targetDir = Path.Combine(_customDir, profileName);
                 }
 
@@ -601,9 +964,10 @@ namespace BlitzVoiceManager
             finally { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, true); }
         }
 
+
         private void DeleteProfile_Click(object sender, RoutedEventArgs e)
         {
-            if (ProfilesListBox.SelectedItem is not VoiceProfileItem selected) return;
+            if ((ProfilesListBox.SelectedItem as ListBoxItem)?.Tag is not VoiceProfileItem selected) return; 
             if (selected.IsOfficial)
             {
                 SetLog("Встроенные официальные озвучки защищены от удаления.", true);
@@ -616,7 +980,7 @@ namespace BlitzVoiceManager
 
         private void InstallMod_Click(object sender, RoutedEventArgs e)
         {
-            if (ProfilesListBox.SelectedItem is not VoiceProfileItem selected)
+            if ((ProfilesListBox.SelectedItem as ListBoxItem)?.Tag is not VoiceProfileItem selected)
             {
                 SetLog("Сначала выбери озвучку из списка слева!", true);
                 return;
@@ -630,7 +994,6 @@ namespace BlitzVoiceManager
             }
         }
 
-
         private void RestoreOriginal_Click(object sender, RoutedEventArgs e)
         {
             if (!HasBackup())
@@ -643,10 +1006,105 @@ namespace BlitzVoiceManager
                 _config.ActiveProfile = "Оригинальная озвучка";
                 SaveConfig();
                 UpdateStatusUI();
-                if (ProfilesListBox.SelectedItem is VoiceProfileItem selected)
+                if ((ProfilesListBox.SelectedItem as ListBoxItem)?.Tag is VoiceProfileItem selected)
                     InstallButton.Content = $"УСТАНОВИТЬ: {selected.Name.ToUpper()}";
             }
         }
+
+        private void LaunchGame_Click(object sender, RoutedEventArgs e)
+        {
+            if (string.IsNullOrEmpty(_config.GameDataPath) || !Directory.Exists(_config.GameDataPath))
+            {
+                SetLog("Сначала укажи папку игры через кнопку «Обзор...»!", true);
+                return;
+            }
+
+            string? gameRoot = Directory.GetParent(_config.GameDataPath)?.FullName;
+            if (gameRoot == null) return;
+
+            string[] exeNames = { "tanksblitz.exe", "wotblitz.exe" };
+            string? foundExe = exeNames
+                .Select(name => Path.Combine(gameRoot, name))
+                .FirstOrDefault(File.Exists);
+
+            if (foundExe != null)
+            {
+                Process.Start(new ProcessStartInfo(foundExe)
+                {
+                    WorkingDirectory = gameRoot,
+                    UseShellExecute = true
+                });
+                SetLog($"Запускаю {Path.GetFileName(foundExe)}...");
+            }
+            else
+            {
+                SetLog("Не найден файл tanksblitz.exe или wotblitz.exe в папке игры!", true);
+            }
+        }
+
+        private void StopPreview()
+        {
+            _player.Stop();
+            _player.Close();
+            if (_activePlayBtn != null)
+            {
+                _activePlayBtn.Content = "▶";
+                _activePlayBtn.Foreground = BrushFromHex("#9CA3AF");
+            }
+            _activePlayBtn = null;
+            _playingPackName = null;
+        }
+
+        private async Task TogglePreviewAsync(VoiceProfileItem item, Button playBtn)
+        {
+            if (_playingPackName == item.Name)
+            {
+                StopPreview();
+                SetLog("Предпрослушка остановлена.");
+                return;
+            }
+
+            StopPreview();
+
+            if (!_previewUrls.TryGetValue(item.Name, out string? url) || string.IsNullOrWhiteSpace(url))
+            {
+                SetLog("Для этой озвучки пока нет аудио-примера.", true);
+                return;
+            }
+
+            try
+            {
+                playBtn.IsEnabled = false;
+                string ext = Path.GetExtension(new Uri(url).AbsolutePath);
+                if (string.IsNullOrEmpty(ext)) ext = ".mp3";
+                string cacheFile = Path.Combine(_previewsDir, item.Name + ext);
+
+                if (!File.Exists(cacheFile))
+                {
+                    SetLog($"Загружаю пример озвучки «{item.Name}»...");
+                    byte[] audioData = await _http.GetByteArrayAsync(url);
+                    await File.WriteAllBytesAsync(cacheFile, audioData);
+                }
+
+                _player.Open(new Uri(cacheFile));
+                _player.Play();
+
+                _activePlayBtn = playBtn;
+                _playingPackName = item.Name;
+                playBtn.Content = "⏹";
+                playBtn.Foreground = BrushFromHex("#FF8C00");
+                SetLog($"Играет пример: {item.Name}");
+            }
+            catch (Exception ex)
+            {
+                SetLog($"Ошибка воспроизведения примера: {ex.Message}", true);
+            }
+            finally
+            {
+                playBtn.IsEnabled = true;
+            }
+        }
+
 
 
         private bool ApplyVoiceFiles(string sourceRoot, string displayName)
@@ -793,6 +1251,75 @@ namespace BlitzVoiceManager
                 ActiveStatusText.Foreground = BrushFromHex("#FF8C00");
             else
                 ActiveStatusText.Foreground = BrushFromHex("#F59E0B");
+        }
+
+                private async Task CheckForAppUpdateAsync()
+        {
+            try
+            {
+                string json = await _http.GetStringAsync($"{AppVersionUrl}?t={DateTimeOffset.UtcNow.ToUnixTimeSeconds()}");
+                var info = JsonSerializer.Deserialize<RemoteAppVersion>(json);
+                if (info == null || string.IsNullOrWhiteSpace(info.version) || string.IsNullOrWhiteSpace(info.exe_url))
+                    return;
+
+                if (info.version.Trim() != AppVersion)
+                {
+                    _remoteExeUrl = info.exe_url.Trim();
+                    UpdateAppBtn.Content = $"↑ Обновить до v{info.version.Trim()}";
+                    UpdateAppBtn.Visibility = Visibility.Visible;
+                }
+            }
+            catch { }
+        }
+
+        private async void UpdateApp_Click(object sender, RoutedEventArgs e)
+        {
+            if (string.IsNullOrEmpty(_remoteExeUrl)) return;
+
+            string? currentExe = Environment.ProcessPath;
+            if (string.IsNullOrEmpty(currentExe) || !currentExe.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
+            {
+                SetLog("Автообновление работает только в собранном .exe файле!", true);
+                return;
+            }
+
+            UpdateAppBtn.IsEnabled = false;
+            UpdateAppBtn.Content = "Скачиваю обнову...";
+            SetLog("Скачиваю новую версию Blitz Voice Manager...");
+
+            try
+            {
+                string newExePath = currentExe + ".new";
+                byte[] exeBytes = await _http.GetByteArrayAsync(_remoteExeUrl);
+                await File.WriteAllBytesAsync(newExePath, exeBytes);
+
+                string batPath = Path.Combine(Path.GetTempPath(), "bvm_updater.bat");
+                string exeName = Path.GetFileName(currentExe);
+                string batScript =
+                    "@echo off\r\n" +
+                    "timeout /t 2 /nobreak > nul\r\n" +
+                    $"move /y \"{newExePath}\" \"{currentExe}\" > nul\r\n" +
+                    $"start \"\" \"{currentExe}\"\r\n" +
+                    "del \"%~f0\"\r\n";
+
+                await File.WriteAllTextAsync(batPath, batScript);
+
+                Process.Start(new ProcessStartInfo
+                {
+                    FileName = "cmd.exe",
+                    Arguments = $"/c \"{batPath}\"",
+                    WindowStyle = ProcessWindowStyle.Hidden,
+                    CreateNoWindow = true
+                });
+
+                Application.Current.Shutdown();
+            }
+            catch (Exception ex)
+            {
+                SetLog($"Ошибка обновления: {ex.Message}", true);
+                UpdateAppBtn.IsEnabled = true;
+                UpdateAppBtn.Content = "↑ Повторить обнову";
+            }
         }
 
 
