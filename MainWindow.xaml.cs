@@ -21,6 +21,11 @@ namespace BlitzVoiceManager
         public string GameDataPath { get; set; } = "";
         public string ActiveProfile { get; set; } = "Оригинальная озвучка";
         public List<string> Favorites { get; set; } = new();
+        
+        public bool IsLightTheme { get; set; } = false;
+        public string AccentColor { get; set; } = "#FF8C00";
+        public string BackgroundImagePath { get; set; } = "";
+
     }
 
     public class VoiceProfileItem
@@ -53,7 +58,7 @@ namespace BlitzVoiceManager
         private const string ManifestUrl = "https://github.com/ipsoyob/blitz-voice-packs/raw/main/packs.json";
         private static readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(25) };
 
-        private const string AppVersion = "1.1";
+        private const string AppVersion = "1.2";
         private const string AppVersionUrl = "https://github.com/ipsoyob/blitz-voice-packs/raw/refs/heads/main/app_version.json";
 
         private Button UpdateAppBtn = null!;
@@ -75,6 +80,14 @@ namespace BlitzVoiceManager
         private Button InstallButton = null!;
         private Button DeleteButton = null!;
         private Button SyncButton = null!;
+        private ProgressBar DownloadProgress = null!;
+
+        private Border MainWindowBorder = null!;
+        private Border BgOverlayBorder = null!;
+        private Button ThemeBtn = null!;
+        private Button AccentBtn = null!;
+        private Button WallpaperBtn = null!;
+
 
         private readonly string _previewsDir;
         private readonly Dictionary<string, string> _previewUrls = new(StringComparer.OrdinalIgnoreCase);
@@ -102,8 +115,9 @@ namespace BlitzVoiceManager
 
 
             EnsureOriginalBackup();
-            BuildUI();
             LoadConfig();
+            BuildUI();
+            ApplyCustomTheme();
             AutoDetectGamePath();
             RefreshProfilesList();
             UpdateStatusUI();
@@ -126,30 +140,41 @@ namespace BlitzVoiceManager
 
         private Button MakeButton(string text, bool accent, RoutedEventHandler onClick)
         {
+            string accentHex = string.IsNullOrWhiteSpace(_config.AccentColor) ? "#FF8C00" : _config.AccentColor;
             var btn = new Button
             {
                 Content = text,
-                Background = BrushFromHex(accent ? "#FF8C00" : "#252A34"),
+                Tag = accent ? "accent" : "normal",
+                Background = BrushFromHex(accent ? accentHex : "#252A34"),
                 Foreground = BrushFromHex(accent ? "#121417" : "#F3F4F6"),
                 FontWeight = accent ? FontWeights.Bold : FontWeights.SemiBold,
                 FontSize = accent ? 14 : 13,
                 Padding = new Thickness(14, 9, 14, 9),
-                BorderBrush = BrushFromHex(accent ? "#FF8C00" : "#353C4A"),
+                BorderBrush = BrushFromHex(accent ? accentHex : "#353C4A"),
                 BorderThickness = new Thickness(1),
                 Cursor = Cursors.Hand
             };
             btn.Click += onClick;
             return btn;
         }
-        private void BuildUI()
+
+                private void BuildUI()
         {
-            var mainBorder = new Border
+            MainWindowBorder = new Border
             {
                 Background = BrushFromHex("#121417"),
                 BorderBrush = BrushFromHex("#2A2F3A"),
                 BorderThickness = new Thickness(1.5),
                 CornerRadius = new CornerRadius(14)
             };
+
+            var bgHostGrid = new Grid();
+            BgOverlayBorder = new Border
+            {
+                CornerRadius = new CornerRadius(13),
+                Background = Brushes.Transparent
+            };
+            bgHostGrid.Children.Add(BgOverlayBorder);
 
             var layout = new Grid();
             layout.RowDefinitions.Add(new RowDefinition { Height = new GridLength(46) });
@@ -158,6 +183,7 @@ namespace BlitzVoiceManager
 
             var header = new Border
             {
+                Tag = "header",
                 Background = BrushFromHex("#1A1D24"),
                 CornerRadius = new CornerRadius(14, 14, 0, 0),
                 Padding = new Thickness(18, 0, 12, 0)
@@ -166,7 +192,7 @@ namespace BlitzVoiceManager
 
             var headerGrid = new Grid();
             var titleStack = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-            titleStack.Children.Add(new TextBlock { Text = "⚡ BLITZ VOICE MANAGER", Foreground = BrushFromHex("#F3F4F6"), FontWeight = FontWeights.Bold, FontSize = 14 });
+            titleStack.Children.Add(new TextBlock { Text = "⚡ BLITZ VOICE MANAGER", Tag = "title", Foreground = BrushFromHex("#F3F4F6"), FontWeight = FontWeights.Bold, FontSize = 14 });
             titleStack.Children.Add(new TextBlock { Text = "by @putin_blitz", Foreground = BrushFromHex("#6B7280"), FontSize = 12, Margin = new Thickness(10, 2, 0, 0) });
 
             UpdateAppBtn = new Button
@@ -187,15 +213,86 @@ namespace BlitzVoiceManager
             UpdateAppBtn.Click += UpdateApp_Click;
             titleStack.Children.Add(UpdateAppBtn);
 
-
-
             var winBtns = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center };
-            var infoBtn = new Button { Content = "?", Width = 32, Height = 28, Background = Brushes.Transparent, Foreground = BrushFromHex("#9CA3AF"), FontWeight = FontWeights.Bold, BorderThickness = new Thickness(0), Cursor = Cursors.Hand, ToolTip = "О программе и исходный код" };
+
+            ThemeBtn = new Button
+            {
+                Content = _config.IsLightTheme ? "🌙" : "☀",
+                Background = Brushes.Transparent,
+                Foreground = BrushFromHex("#9CA3AF"),
+                FontSize = 13,
+                Padding = new Thickness(7, 2, 7, 2),
+                BorderThickness = new Thickness(0),
+                Cursor = Cursors.Hand,
+                ToolTip = "Переключить тему (Тёмная / Светлая)"
+            };
+            ThemeBtn.Click += (_, _) =>
+            {
+                _config.IsLightTheme = !_config.IsLightTheme;
+                SaveConfig();
+                ApplyCustomTheme();
+            };
+
+            AccentBtn = new Button
+            {
+                Content = "●",
+                Background = Brushes.Transparent,
+                Foreground = BrushFromHex(string.IsNullOrWhiteSpace(_config.AccentColor) ? "#FF8C00" : _config.AccentColor),
+                FontSize = 15,
+                Padding = new Thickness(7, 0, 7, 2),
+                BorderThickness = new Thickness(0),
+                Cursor = Cursors.Hand,
+                ToolTip = "Сменить акцентный цвет"
+            };
+            AccentBtn.Click += (_, _) =>
+            {
+                string[] palette = { "#FF8C00", "#3B82F6", "#8B5CF6", "#10B981", "#EF4444" };
+                string current = string.IsNullOrWhiteSpace(_config.AccentColor) ? "#FF8C00" : _config.AccentColor;
+                int idx = Array.IndexOf(palette, current);
+                _config.AccentColor = palette[(idx + 1) % palette.Length];
+                SaveConfig();
+                ApplyCustomTheme();
+            };
+                        WallpaperBtn = new Button
+            {
+                Content = "Обои",
+                Background = Brushes.Transparent,
+                Foreground = BrushFromHex("#9CA3AF"),
+                FontSize = 11,
+                Padding = new Thickness(7, 2, 7, 2),
+                BorderThickness = new Thickness(0),
+                Cursor = Cursors.Hand,
+                ToolTip = "ЛКМ: выбрать картинку на фон • ПКМ: сбросить обои"
+            };
+            WallpaperBtn.Click += (_, _) =>
+            {
+                var dlg = new OpenFileDialog { Filter = "Картинки (*.png;*.jpg;*.jpeg)|*.png;*.jpg;*.jpeg", Title = "Выбери картинку на фон" };
+                if (dlg.ShowDialog() == true)
+                {
+                    _config.BackgroundImagePath = dlg.FileName;
+                    SaveConfig();
+                    ApplyCustomTheme();
+                    SetLog("Фоновое изображение установлено.");
+                }
+            };
+            WallpaperBtn.MouseRightButtonUp += (_, _) =>
+            {
+                _config.BackgroundImagePath = "";
+                SaveConfig();
+                ApplyCustomTheme();
+                SetLog("Стандартный фон восстановлен.");
+            };
+
+            var infoBtn = new Button { Content = "?", Width = 30, Height = 28, Background = Brushes.Transparent, Foreground = BrushFromHex("#9CA3AF"), FontWeight = FontWeights.Bold, BorderThickness = new Thickness(0), Cursor = Cursors.Hand, ToolTip = "О программе и исходный код" };
             infoBtn.Click += About_Click;
-            var minBtn = new Button { Content = "—", Width = 32, Height = 28, Background = Brushes.Transparent, Foreground = BrushFromHex("#9CA3AF"), BorderThickness = new Thickness(0), Cursor = Cursors.Hand };
+            var minBtn = new Button { Content = "—", Width = 30, Height = 28, Background = Brushes.Transparent, Foreground = BrushFromHex("#9CA3AF"), BorderThickness = new Thickness(0), Cursor = Cursors.Hand };
             minBtn.Click += (_, _) => WindowState = WindowState.Minimized;
-            var closeBtn = new Button { Content = "✕", Width = 32, Height = 28, Background = Brushes.Transparent, Foreground = BrushFromHex("#9CA3AF"), BorderThickness = new Thickness(0), Cursor = Cursors.Hand };
+            var closeBtn = new Button { Content = "✕", Width = 30, Height = 28, Background = Brushes.Transparent, Foreground = BrushFromHex("#9CA3AF"), BorderThickness = new Thickness(0), Cursor = Cursors.Hand };
             closeBtn.Click += (_, _) => Close();
+
+            winBtns.Children.Add(ThemeBtn);
+            winBtns.Children.Add(AccentBtn);
+            winBtns.Children.Add(WallpaperBtn);
             winBtns.Children.Add(infoBtn);
             winBtns.Children.Add(minBtn);
             winBtns.Children.Add(closeBtn);
@@ -211,7 +308,7 @@ namespace BlitzVoiceManager
             body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(18) });
             body.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-            var leftCard = new Border { Background = BrushFromHex("#1A1D24"), BorderBrush = BrushFromHex("#2A2F3A"), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(10), Padding = new Thickness(14) };
+            var leftCard = new Border { Tag = "card", Background = BrushFromHex("#1A1D24"), BorderBrush = BrushFromHex("#2A2F3A"), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(10), Padding = new Thickness(14) };
             var leftGrid = new Grid();
             leftGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
             leftGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
@@ -228,6 +325,22 @@ namespace BlitzVoiceManager
             ProfilesListBox = new ListBox { Background = Brushes.Transparent, BorderThickness = new Thickness(0), Foreground = BrushFromHex("#F3F4F6"), FontSize = 14 };
             ProfilesListBox.SelectionChanged += (_, _) =>
             {
+                string accentHex = string.IsNullOrWhiteSpace(_config.AccentColor) ? "#FF8C00" : _config.AccentColor;
+                foreach (ListBoxItem li in ProfilesListBox.Items)
+                {
+                    if (li.Content is Border b)
+                    {
+                        b.BorderBrush = BrushFromHex(_config.IsLightTheme ? "#D1D5DB" : "#2E3440");
+                        b.BorderThickness = new Thickness(1);
+                    }
+                }
+
+                if (ProfilesListBox.SelectedItem is ListBoxItem selItem && selItem.Content is Border selBorder)
+                {
+                    selBorder.BorderBrush = BrushFromHex(accentHex);
+                    selBorder.BorderThickness = new Thickness(1.5);
+                }
+
                 if ((ProfilesListBox.SelectedItem as ListBoxItem)?.Tag is VoiceProfileItem item)
                 {
                     InstallButton.Content = $"УСТАНОВИТЬ: {item.Name.ToUpper()}";
@@ -236,10 +349,10 @@ namespace BlitzVoiceManager
                     DeleteButton.Opacity = item.IsOfficial ? 0.35 : 1.0;
                 }
             };
+
             Grid.SetRow(ProfilesListBox, 1);
             leftGrid.Children.Add(ProfilesListBox);
-
-            var bottomLeftStack = new StackPanel { Margin = new Thickness(0, 10, 0, 0) };
+                        var bottomLeftStack = new StackPanel { Margin = new Thickness(0, 10, 0, 0) };
             SyncButton = MakeButton("↻ Обновить паки с GitHub", false, SyncGitHub_Click);
             SyncButton.Margin = new Thickness(0, 0, 0, 8);
             bottomLeftStack.Children.Add(SyncButton);
@@ -271,13 +384,13 @@ namespace BlitzVoiceManager
             rightGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(14) });
             rightGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
 
-            var pathCard = new Border { Background = BrushFromHex("#1A1D24"), BorderBrush = BrushFromHex("#2A2F3A"), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(10), Padding = new Thickness(14) };
+            var pathCard = new Border { Tag = "card", Background = BrushFromHex("#1A1D24"), BorderBrush = BrushFromHex("#2A2F3A"), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(10), Padding = new Thickness(14) };
             var pathStack = new StackPanel();
             pathStack.Children.Add(new TextBlock { Text = "ПАПКА ИГРЫ (TANKS BLITZ / WOT BLITZ)", Foreground = BrushFromHex("#9CA3AF"), FontWeight = FontWeights.Bold, FontSize = 11, Margin = new Thickness(0, 0, 0, 6) });
             var pathRow = new Grid();
             pathRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             pathRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            GamePathText = new TextBlock { Text = "Не выбрана", Foreground = BrushFromHex("#E5E7EB"), FontSize = 12, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0, 0, 10, 0) };
+            GamePathText = new TextBlock { Text = "Не выбрана", Tag = "title", Foreground = BrushFromHex("#E5E7EB"), FontSize = 12, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis, Margin = new Thickness(0, 0, 10, 0) };
             var browseBtn = MakeButton("Обзор...", false, SelectGameFolder_Click);
             Grid.SetColumn(GamePathText, 0);
             Grid.SetColumn(browseBtn, 1);
@@ -288,8 +401,7 @@ namespace BlitzVoiceManager
             Grid.SetRow(pathCard, 0);
             rightGrid.Children.Add(pathCard);
 
-
-            var statusCard = new Border { Background = BrushFromHex("#1A1D24"), BorderBrush = BrushFromHex("#2A2F3A"), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(10), Padding = new Thickness(16) };
+            var statusCard = new Border { Tag = "card", Background = BrushFromHex("#1A1D24"), BorderBrush = BrushFromHex("#2A2F3A"), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(10), Padding = new Thickness(16) };
             var statusStack = new StackPanel();
             var statusTop = new Grid();
             statusTop.Children.Add(new TextBlock { Text = "ТЕКУЩИЙ СТАТУС", Foreground = BrushFromHex("#9CA3AF"), FontWeight = FontWeights.Bold, FontSize = 11 });
@@ -302,8 +414,8 @@ namespace BlitzVoiceManager
             statusCard.Child = statusStack;
             Grid.SetRow(statusCard, 2);
             rightGrid.Children.Add(statusCard);
-            
-            var actionCard = new Border { Background = BrushFromHex("#1A1D24"), BorderBrush = BrushFromHex("#2A2F3A"), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(10), Padding = new Thickness(16) };
+
+            var actionCard = new Border { Tag = "card", Background = BrushFromHex("#1A1D24"), BorderBrush = BrushFromHex("#2A2F3A"), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(10), Padding = new Thickness(16) };
             var actionStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
             InstallButton = MakeButton("УСТАНОВИТЬ ВЫБРАННУЮ ОЗВУЧКУ", true, InstallMod_Click);
             InstallButton.Height = 46;
@@ -320,28 +432,54 @@ namespace BlitzVoiceManager
             Grid.SetRow(actionCard, 4);
             rightGrid.Children.Add(actionCard);
 
-
             Grid.SetColumn(rightGrid, 2);
             body.Children.Add(rightGrid);
             Grid.SetRow(body, 1);
             layout.Children.Add(body);
 
-            var footer = new Border { Background = BrushFromHex("#161920"), CornerRadius = new CornerRadius(0, 0, 14, 14), Padding = new Thickness(18, 0, 18, 0) };
+            var footer = new Border { Tag = "footer", Background = BrushFromHex("#161920"), CornerRadius = new CornerRadius(0, 0, 14, 14), Padding = new Thickness(18, 0, 18, 0) };
             var footerGrid = new Grid();
-            StatusLogText = new TextBlock { Text = "Готов к работе. Выбери озвучку из списка слева.", Foreground = BrushFromHex("#9CA3AF"), FontSize = 12, VerticalAlignment = VerticalAlignment.Center };
+            footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(120) });
+
+            var logStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            StatusLogText = new TextBlock { Text = "Готов к работе. Выбери озвучку из списка слева.", Foreground = BrushFromHex("#9CA3AF"), FontSize = 12 };
+            DownloadProgress = new ProgressBar
+            {
+                Height = 4,
+                Margin = new Thickness(0, 4, 0, 0),
+                Background = BrushFromHex("#1A1D24"),
+                Foreground = BrushFromHex("#FF8C00"),
+                BorderThickness = new Thickness(0),
+                Visibility = Visibility.Collapsed,
+                Minimum = 0,
+                Maximum = 100
+            };
+            logStack.Children.Add(StatusLogText);
+            logStack.Children.Add(DownloadProgress);
+            Grid.SetColumn(logStack, 0);
+
             var tgLink = new TextBlock { Text = "t.me/putin_blitz", Foreground = BrushFromHex("#6B7280"), FontSize = 12, HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Center, Cursor = Cursors.Hand };
             tgLink.MouseLeftButtonDown += (_, _) => Process.Start(new ProcessStartInfo("https://t.me/putin_blitz") { UseShellExecute = true });
-            footerGrid.Children.Add(StatusLogText);
+            Grid.SetColumn(tgLink, 1);
+
+            footerGrid.Children.Add(logStack);
             footerGrid.Children.Add(tgLink);
             footer.Child = footerGrid;
             Grid.SetRow(footer, 2);
             layout.Children.Add(footer);
 
-            mainBorder.Child = layout;
-            RootGrid.Children.Add(mainBorder);
+            bgHostGrid.Children.Add(layout);
+            MainWindowBorder.Child = bgHostGrid;
+            RootGrid.Children.Add(MainWindowBorder);
         }
+
+
         private void About_Click(object sender, RoutedEventArgs e)
         {
+            bool light = _config.IsLightTheme;
+            string accent = string.IsNullOrWhiteSpace(_config.AccentColor) ? "#FF8C00" : _config.AccentColor;
+
             var win = new Window
             {
                 Width = 440,
@@ -356,8 +494,8 @@ namespace BlitzVoiceManager
 
             var card = new Border
             {
-                Background = BrushFromHex("#1A1D24"),
-                BorderBrush = BrushFromHex("#353C4A"),
+                Background = BrushFromHex(light ? "#FFFFFF" : "#1A1D24"),
+                BorderBrush = BrushFromHex(light ? "#D1D5DB" : "#353C4A"),
                 BorderThickness = new Thickness(1.5),
                 CornerRadius = new CornerRadius(12),
                 Padding = new Thickness(20)
@@ -366,19 +504,19 @@ namespace BlitzVoiceManager
             var stack = new StackPanel();
 
             var top = new Grid { Margin = new Thickness(0, 0, 0, 12) };
-            top.Children.Add(new TextBlock { Text = "⚡ О ПРОГРАММЕ: BLITZ VOICE MANAGER", Foreground = BrushFromHex("#FF8C00"), FontWeight = FontWeights.Bold, FontSize = 13, VerticalAlignment = VerticalAlignment.Center });
-            var closeX = new Button { Content = "✕", Width = 28, Height = 24, HorizontalAlignment = HorizontalAlignment.Right, Background = Brushes.Transparent, Foreground = BrushFromHex("#9CA3AF"), BorderThickness = new Thickness(0), Cursor = Cursors.Hand };
+            top.Children.Add(new TextBlock { Text = "⚡ О ПРОГРАММЕ: BLITZ VOICE MANAGER", Foreground = BrushFromHex(accent), FontWeight = FontWeights.Bold, FontSize = 13, VerticalAlignment = VerticalAlignment.Center });
+            var closeX = new Button { Content = "✕", Width = 28, Height = 24, HorizontalAlignment = HorizontalAlignment.Right, Background = Brushes.Transparent, Foreground = BrushFromHex(light ? "#6B7280" : "#9CA3AF"), BorderThickness = new Thickness(0), Cursor = Cursors.Hand };
             closeX.Click += (_, _) => win.Close();
             top.Children.Add(closeX);
             stack.Children.Add(top);
 
             stack.Children.Add(new TextBlock
             {
-                Text = "Версия 1.1 • Автор: @putin_blitz\n\n" +
+                Text = $"Версия {AppVersion} • Автор: @putin_blitz\n\n" +
                        "• Хранит оригинальную озвучку для отката в один клик.\n" +
                        "• Сверяет файлы по размеру и SHA-256 без лишней перезаписи.\n" +
                        "• Проверяет обновы в фоне и скачивает новые паки напрямую с GitHub.",
-                Foreground = BrushFromHex("#E5E7EB"),
+                Foreground = BrushFromHex(light ? "#111827" : "#E5E7EB"),
                 FontSize = 13,
                 TextWrapping = TextWrapping.Wrap,
                 LineHeight = 20,
@@ -392,10 +530,16 @@ namespace BlitzVoiceManager
 
             var ghBtn = MakeButton("Открыть GitHub", true, (_, _) =>
             {
-                Process.Start(new ProcessStartInfo("https://github.com/ipsoyob/BlitzVoiceManager") { UseShellExecute = true });
+                Process.Start(new ProcessStartInfo("https://github.com") { UseShellExecute = true });
                 win.Close();
             });
             var okBtn = MakeButton("Закрыть", false, (_, _) => win.Close());
+            if (light)
+            {
+                okBtn.Background = BrushFromHex("#E5E7EB");
+                okBtn.BorderBrush = BrushFromHex("#D1D5DB");
+                okBtn.Foreground = BrushFromHex("#111827");
+            }
 
             Grid.SetColumn(ghBtn, 0);
             Grid.SetColumn(okBtn, 2);
@@ -407,6 +551,7 @@ namespace BlitzVoiceManager
             win.Content = card;
             win.ShowDialog();
         }
+
 
         private void LoadConfig()
         {
@@ -666,8 +811,10 @@ namespace BlitzVoiceManager
 
             ListBoxItem? itemToSelect = null;
 
-            foreach (var p in profiles)
+                        foreach (var p in profiles)
             {
+                bool light = _config.IsLightTheme;
+                string accent = string.IsNullOrWhiteSpace(_config.AccentColor) ? "#FF8C00" : _config.AccentColor;
                 bool isFav = _config.Favorites.Contains(p.Name);
 
                 var rowGrid = new Grid();
@@ -678,8 +825,8 @@ namespace BlitzVoiceManager
 
                 var badgeBorder = new Border
                 {
-                    Background = BrushFromHex(p.IsOfficial ? "#33FF8C00" : "#226B7280"),
-                    BorderBrush = BrushFromHex(p.IsOfficial ? "#FF8C00" : "#4B5563"),
+                    Background = BrushFromHex(p.IsOfficial ? $"#26{accent.TrimStart('#')}" : "#226B7280"),
+                    BorderBrush = BrushFromHex(p.IsOfficial ? accent : "#4B5563"),
                     BorderThickness = new Thickness(1),
                     CornerRadius = new CornerRadius(4),
                     Padding = new Thickness(5, 1, 5, 1),
@@ -689,7 +836,7 @@ namespace BlitzVoiceManager
                 badgeBorder.Child = new TextBlock
                 {
                     Text = p.IsOfficial ? "ОФИЦ" : "МОД",
-                    Foreground = BrushFromHex(p.IsOfficial ? "#FF9E2C" : "#9CA3AF"),
+                    Foreground = BrushFromHex(p.IsOfficial ? accent : "#9CA3AF"),
                     FontSize = 9,
                     FontWeight = FontWeights.Bold
                 };
@@ -698,7 +845,7 @@ namespace BlitzVoiceManager
                 var titleText = new TextBlock
                 {
                     Text = p.Name,
-                    Foreground = BrushFromHex("#F3F4F6"),
+                    Foreground = BrushFromHex(light ? "#111827" : "#F3F4F6"),
                     FontSize = 13.5,
                     FontWeight = FontWeights.Medium,
                     VerticalAlignment = VerticalAlignment.Center,
@@ -712,7 +859,7 @@ namespace BlitzVoiceManager
                     var playBtn = new Button
                     {
                         Content = isThisPlaying ? "⏹" : "▶",
-                        Foreground = BrushFromHex(isThisPlaying ? "#FF8C00" : "#9CA3AF"),
+                        Foreground = BrushFromHex(isThisPlaying ? accent : "#9CA3AF"),
                         Background = Brushes.Transparent,
                         BorderThickness = new Thickness(0),
                         FontSize = 12,
@@ -733,7 +880,7 @@ namespace BlitzVoiceManager
                 var favBtn = new Button
                 {
                     Content = isFav ? "♥" : "♡",
-                    Foreground = BrushFromHex(isFav ? "#FF8C00" : "#6B7280"),
+                    Foreground = BrushFromHex(isFav ? accent : "#6B7280"),
                     Background = Brushes.Transparent,
                     BorderThickness = new Thickness(0),
                     FontSize = 15,
@@ -758,11 +905,26 @@ namespace BlitzVoiceManager
                 rowGrid.Children.Add(titleText);
                 rowGrid.Children.Add(favBtn);
 
+                var itemCard = new Border
+                {
+                    Background = BrushFromHex(light ? "#B3F3F4F6" : "#99222630"),
+                    BorderBrush = BrushFromHex(light ? "#99D1D5DB" : "#662E3440"),
+                    BorderThickness = new Thickness(1),
+                    CornerRadius = new CornerRadius(8),
+                    Padding = new Thickness(10, 8, 10, 8),
+                    Child = rowGrid
+                };
+
+
                 var lbi = new ListBoxItem
                 {
-                    Content = rowGrid,
+                    Content = itemCard,
                     Tag = p,
-                    HorizontalContentAlignment = HorizontalAlignment.Stretch
+                    HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                    Background = Brushes.Transparent,
+                    BorderThickness = new Thickness(0),
+                    Padding = new Thickness(0),
+                    Margin = new Thickness(0, 0, 0, 6)
                 };
 
                 ProfilesListBox.Items.Add(lbi);
@@ -841,8 +1003,15 @@ namespace BlitzVoiceManager
                 int added = 0;
                 int skipped = 0;
 
+                DownloadProgress.Visibility = Visibility.Visible;
+                DownloadProgress.Value = 0;
+
+                int totalCount = remotePacks.Count;
+                int currentIndex = 0;
+
                 foreach (var pack in remotePacks)
                 {
+                    currentIndex++;
                     if (string.IsNullOrWhiteSpace(pack.name) || string.IsNullOrWhiteSpace(pack.url)) continue;
 
                     string safeName = string.Concat(pack.name.Trim().Split(Path.GetInvalidFileNameChars()));
@@ -855,16 +1024,44 @@ namespace BlitzVoiceManager
                     if (File.Exists(destFile))
                     {
                         skipped++;
+                        DownloadProgress.Value = (double)currentIndex / totalCount * 100;
                         continue;
                     }
 
-                    SetLog($"Скачиваю «{safeName}»...");
-                    byte[] data = await _http.GetByteArrayAsync(pack.url.Trim());
+                    SetLog($"Скачиваю «{safeName}» ({currentIndex}/{totalCount})...");
+                    
+                    byte[] data;
+                    using (var resp = await _http.GetAsync(pack.url.Trim(), HttpCompletionOption.ResponseHeadersRead))
+                    {
+                        resp.EnsureSuccessStatusCode();
+                        var totalBytes = resp.Content.Headers.ContentLength ?? -1L;
+                        using var stream = await resp.Content.ReadAsStreamAsync();
+                        using var ms = new MemoryStream();
+                        var buffer = new byte[8192];
+                        long totalRead = 0;
+                        int read;
+                        while ((read = await stream.ReadAsync(buffer, 0, buffer.Length)) > 0)
+                        {
+                            await ms.WriteAsync(buffer, 0, read);
+                            totalRead += read;
+                            if (totalBytes > 0)
+                            {
+                                double fileProgress = (double)totalRead / totalBytes;
+                                double baseProgress = (double)(currentIndex - 1) / totalCount * 100;
+                                double spanProgress = (double)1 / totalCount * fileProgress * 100;
+                                DownloadProgress.Value = Math.Min(100, baseProgress + spanProgress);
+                            }
+                        }
+                        data = ms.ToArray();
+                    }
 
                     Directory.CreateDirectory(packDir);
                     await File.WriteAllBytesAsync(destFile, data);
                     added++;
+                    DownloadProgress.Value = (double)currentIndex / totalCount * 100;
                 }
+
+                DownloadProgress.Visibility = Visibility.Collapsed;
 
                 RefreshProfilesList();
                 UpdateStatusUI();
@@ -879,13 +1076,14 @@ namespace BlitzVoiceManager
             }
             catch (Exception ex)
             {
+                DownloadProgress.Visibility = Visibility.Collapsed;
                 SetLog($"Ошибка загрузки с GitHub: {ex.Message}", true);
             }
             finally
-                {
-                    if (sender is Button btn2) btn2.IsEnabled = true;
-                }
-
+            {
+                DownloadProgress.Visibility = Visibility.Collapsed;
+                if (sender is Button btn2) btn2.IsEnabled = true;
+            }
         }
 
         private void Window_Drop(object sender, DragEventArgs e)
@@ -1253,7 +1451,7 @@ namespace BlitzVoiceManager
                 ActiveStatusText.Foreground = BrushFromHex("#F59E0B");
         }
 
-                private async Task CheckForAppUpdateAsync()
+        private async Task CheckForAppUpdateAsync()
         {
             try
             {
@@ -1262,15 +1460,18 @@ namespace BlitzVoiceManager
                 if (info == null || string.IsNullOrWhiteSpace(info.version) || string.IsNullOrWhiteSpace(info.exe_url))
                     return;
 
-                if (info.version.Trim() != AppVersion)
+                if (Version.TryParse(info.version!.Trim(), out var remoteVer) &&
+                    Version.TryParse(AppVersion, out var localVer) &&
+                    remoteVer! > localVer!)
                 {
-                    _remoteExeUrl = info.exe_url.Trim();
-                    UpdateAppBtn.Content = $"↑ Обновить до v{info.version.Trim()}";
+                    _remoteExeUrl = info.exe_url!.Trim();
+                    UpdateAppBtn.Content = $"↑ Обновить до v{info.version!.Trim()}";
                     UpdateAppBtn.Visibility = Visibility.Visible;
                 }
             }
             catch { }
         }
+
 
         private async void UpdateApp_Click(object sender, RoutedEventArgs e)
         {
@@ -1319,6 +1520,93 @@ namespace BlitzVoiceManager
                 SetLog($"Ошибка обновления: {ex.Message}", true);
                 UpdateAppBtn.IsEnabled = true;
                 UpdateAppBtn.Content = "↑ Повторить обнову";
+            }
+        }
+
+        private void ApplyCustomTheme()
+        {
+            bool light = _config.IsLightTheme;
+            string accent = string.IsNullOrWhiteSpace(_config.AccentColor) ? "#FF8C00" : _config.AccentColor;
+
+            ThemeBtn.Content = light ? "🌙" : "☀";
+            AccentBtn.Foreground = BrushFromHex(accent);
+            DownloadProgress.Foreground = BrushFromHex(accent);
+            UpdateAppBtn.BorderBrush = BrushFromHex(accent);
+            UpdateAppBtn.Foreground = BrushFromHex(accent);
+
+            MainWindowBorder.BorderBrush = BrushFromHex(light ? "#D1D5DB" : "#2A2F3A");
+
+            if (!string.IsNullOrEmpty(_config.BackgroundImagePath) && File.Exists(_config.BackgroundImagePath))
+            {
+                try
+                {
+                    var bmp = new System.Windows.Media.Imaging.BitmapImage(new Uri(_config.BackgroundImagePath));
+                    MainWindowBorder.Background = new ImageBrush(bmp) { Stretch = Stretch.UniformToFill };
+                    BgOverlayBorder.Background = BrushFromHex(light ? "#66FFFFFF" : "#660E1015");
+                }
+                catch
+                {
+                    MainWindowBorder.Background = BrushFromHex(light ? "#F3F4F6" : "#121417");
+                    BgOverlayBorder.Background = Brushes.Transparent;
+                }
+            }
+            else
+            {
+                MainWindowBorder.Background = BrushFromHex(light ? "#F3F4F6" : "#121417");
+                BgOverlayBorder.Background = Brushes.Transparent;
+            }
+
+            ApplyThemeRecursive(RootGrid, light, accent);
+            RefreshProfilesList();
+            UpdateStatusUI();
+        }
+
+        private void ApplyThemeRecursive(DependencyObject parent, bool light, string accent)
+        {
+            int count = VisualTreeHelper.GetChildrenCount(parent);
+            for (int i = 0; i < count; i++)
+            {
+                var child = VisualTreeHelper.GetChild(parent, i);
+                if (child is Border b)
+                {
+                    string? tag = b.Tag as string;
+                    if (tag == "card")
+                    {
+                        b.Background = BrushFromHex(light ? "#B8FFFFFF" : "#991A1D24");
+                        b.BorderBrush = BrushFromHex(light ? "#80D1D5DB" : "#66353C4A");
+                    }
+                    else if (tag == "header")
+                    {
+                        b.Background = BrushFromHex(light ? "#CCFFFFFF" : "#B31A1D24");
+                    }
+                    else if (tag == "footer")
+                    {
+                        b.Background = BrushFromHex(light ? "#CCE5E7EB" : "#B3161920");
+                    }
+
+                }
+                else if (child is Button btn)
+                {
+                    string? tag = btn.Tag as string;
+                    if (tag == "accent")
+                    {
+                        btn.Background = BrushFromHex(accent);
+                        btn.BorderBrush = BrushFromHex(accent);
+                        btn.Foreground = BrushFromHex("#121417");
+                    }
+                    else if (tag == "normal")
+                    {
+                        btn.Background = BrushFromHex(light ? "#E5E7EB" : "#252A34");
+                        btn.BorderBrush = BrushFromHex(light ? "#D1D5DB" : "#353C4A");
+                        btn.Foreground = BrushFromHex(light ? "#111827" : "#F3F4F6");
+                    }
+                }
+                else if (child is TextBlock tb && (tb.Tag as string) == "title")
+                {
+                    tb.Foreground = BrushFromHex(light ? "#111827" : "#F3F4F6");
+                }
+
+                ApplyThemeRecursive(child, light, accent);
             }
         }
 

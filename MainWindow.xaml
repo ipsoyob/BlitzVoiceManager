@@ -43,36 +43,19 @@
             </Setter>
         </Style>
 
-        <!-- Стиль для элементов списка озвучек (карточки без белой системной заливки) -->
         <Style TargetType="ListBoxItem">
-            <Setter Property="OverridesDefaultStyle" Value="True"/>
             <Setter Property="Margin" Value="0,0,0,6"/>
-            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="Padding" Value="0"/>
+            <Setter Property="Background" Value="Transparent"/>
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="ListBoxItem">
-                        <Border x:Name="ItemBd"
-                                Background="#20242D"
-                                BorderBrush="#2B303C"
-                                BorderThickness="1"
-                                CornerRadius="8"
-                                Padding="10,7">
-                            <ContentPresenter/>
-                        </Border>
-                        <ControlTemplate.Triggers>
-                            <Trigger Property="IsMouseOver" Value="True">
-                                <Setter TargetName="ItemBd" Property="Background" Value="#262B36"/>
-                                <Setter TargetName="ItemBd" Property="BorderBrush" Value="#3E4556"/>
-                            </Trigger>
-                            <Trigger Property="IsSelected" Value="True">
-                                <Setter TargetName="ItemBd" Property="Background" Value="#2A2218"/>
-                                <Setter TargetName="ItemBd" Property="BorderBrush" Value="#FF8C00"/>
-                            </Trigger>
-                        </ControlTemplate.Triggers>
+                        <ContentPresenter/>
                     </ControlTemplate>
                 </Setter.Value>
             </Setter>
         </Style>
+
 
         <!-- Тонкий тёмный скроллбар -->
         <Style TargetType="ScrollBar">
