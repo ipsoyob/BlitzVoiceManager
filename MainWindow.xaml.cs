@@ -58,7 +58,7 @@ namespace BlitzVoiceManager
         private const string ManifestUrl = "https://github.com/ipsoyob/blitz-voice-packs/raw/main/packs.json";
         private static readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(25) };
 
-        private const string AppVersion = "1.2";
+        private const string AppVersion = "1.3";
         private const string AppVersionUrl = "https://github.com/ipsoyob/blitz-voice-packs/raw/refs/heads/main/app_version.json";
 
         private Button UpdateAppBtn = null!;
@@ -81,19 +81,21 @@ namespace BlitzVoiceManager
         private Button DeleteButton = null!;
         private Button SyncButton = null!;
         private ProgressBar DownloadProgress = null!;
-
         private Border MainWindowBorder = null!;
         private Border BgOverlayBorder = null!;
         private Button ThemeBtn = null!;
         private Button AccentBtn = null!;
-        private Button WallpaperBtn = null!;
-
+        private System.Windows.Controls.Primitives.Popup ColorPopup = null!;
 
         private readonly string _previewsDir;
         private readonly Dictionary<string, string> _previewUrls = new(StringComparer.OrdinalIgnoreCase);
         private readonly MediaPlayer _player = new();
         private Button? _activePlayBtn;
         private string? _playingPackName;
+
+        private Button WallpaperBtn = null!;
+        private Button ClearWallpaperBtn = null!;
+
 
         public MainWindow()
         {
@@ -129,6 +131,28 @@ namespace BlitzVoiceManager
         private static SolidColorBrush BrushFromHex(string hex) =>
             (SolidColorBrush)new BrushConverter().ConvertFromString(hex)!;
 
+        private static System.Windows.Shapes.Path MakeThemeIcon(bool isLight)
+        {
+            string geo = isLight
+                ? "M 12,3 A 9,9 0 1,0 21,15 A 7,7 0 1,1 12,3 Z"
+                : "M 12,7 A 5,5 0 1,0 12,17 A 5,5 0 1,0 12,7 Z M 12,1 L 12,4 M 12,20 L 12,23 M 4.22,4.22 L 6.34,6.34 M 17.66,17.66 L 19.78,19.78 M 1,12 L 4,12 M 20,12 L 23,12 M 4.22,19.78 L 6.34,17.66 M 17.66,6.34 L 19.78,4.22";
+
+            var color = BrushFromHex(isLight ? "#3B82F6" : "#FBBF24");
+            return new System.Windows.Shapes.Path
+            {
+                Data = Geometry.Parse(geo),
+                Fill = isLight ? color : Brushes.Transparent,
+                Stroke = color,
+                StrokeThickness = 2,
+                StrokeStartLineCap = PenLineCap.Round,
+                StrokeEndLineCap = PenLineCap.Round,
+                Width = 15,
+                Height = 15,
+                Stretch = Stretch.Uniform
+            };
+        }
+
+
         private static (long Size, string Hash) GetFileSignature(string filePath)
         {
             var info = new FileInfo(filePath);
@@ -158,7 +182,7 @@ namespace BlitzVoiceManager
             return btn;
         }
 
-                private void BuildUI()
+        private void BuildUI()
         {
             MainWindowBorder = new Border
             {
@@ -217,15 +241,14 @@ namespace BlitzVoiceManager
 
             ThemeBtn = new Button
             {
-                Content = _config.IsLightTheme ? "🌙" : "☀",
+                Content = MakeThemeIcon(_config.IsLightTheme),
                 Background = Brushes.Transparent,
-                Foreground = BrushFromHex("#9CA3AF"),
-                FontSize = 13,
-                Padding = new Thickness(7, 2, 7, 2),
+                Padding = new Thickness(7, 4, 7, 4),
                 BorderThickness = new Thickness(0),
                 Cursor = Cursors.Hand,
                 ToolTip = "Переключить тему (Тёмная / Светлая)"
             };
+
             ThemeBtn.Click += (_, _) =>
             {
                 _config.IsLightTheme = !_config.IsLightTheme;
@@ -235,34 +258,110 @@ namespace BlitzVoiceManager
 
             AccentBtn = new Button
             {
-                Content = "●",
+                Content = "▼",
                 Background = Brushes.Transparent,
                 Foreground = BrushFromHex(string.IsNullOrWhiteSpace(_config.AccentColor) ? "#FF8C00" : _config.AccentColor),
-                FontSize = 15,
-                Padding = new Thickness(7, 0, 7, 2),
+                FontSize = 11,
+                Padding = new Thickness(7, 2, 7, 2),
                 BorderThickness = new Thickness(0),
                 Cursor = Cursors.Hand,
-                ToolTip = "Сменить акцентный цвет"
+                ToolTip = "Выбрать акцентный цвет или задать свой RGB"
             };
-            AccentBtn.Click += (_, _) =>
+
+            ColorPopup = new System.Windows.Controls.Primitives.Popup
             {
-                string[] palette = { "#FF8C00", "#3B82F6", "#8B5CF6", "#10B981", "#EF4444" };
-                string current = string.IsNullOrWhiteSpace(_config.AccentColor) ? "#FF8C00" : _config.AccentColor;
-                int idx = Array.IndexOf(palette, current);
-                _config.AccentColor = palette[(idx + 1) % palette.Length];
-                SaveConfig();
-                ApplyCustomTheme();
+                PlacementTarget = AccentBtn,
+                Placement = System.Windows.Controls.Primitives.PlacementMode.Bottom,
+                StaysOpen = false,
+                AllowsTransparency = true
             };
-                        WallpaperBtn = new Button
+            ColorPopup.Opened += (_, _) => AccentBtn.Content = "▲";
+            ColorPopup.Closed += (_, _) => AccentBtn.Content = "▼";
+
+            var popupBorder = new Border
+            {
+                Background = BrushFromHex("#1A1D24"),
+                BorderBrush = BrushFromHex("#353C4A"),
+                BorderThickness = new Thickness(1.5),
+                CornerRadius = new CornerRadius(10),
+                Padding = new Thickness(10),
+                Margin = new Thickness(0, 4, 0, 0)
+            };
+
+            var swatchGrid = new System.Windows.Controls.Primitives.UniformGrid { Rows = 2, Columns = 5 };
+            string[] presets =
+            {
+                "#FF7A00", // Ярко-оранжевый (фирменный)
+                "#EF4444", // Насыщенный красный
+                "#FFE600", // Чистый лимонно-жёлтый (сильно светлее оранжевого)
+                "#22C55E", // Сочный зелёный
+                "#06B6D4", // Бирюзовый (Cyan)
+                "#3B82F6", // Ярко-синий
+                "#8B5CF6", // Фиолетовый
+                "#EC4899", // Ярко-розовый (Magenta)
+                "#E5E7EB"  // Светло-белый / серебряный
+            };
+
+            foreach (string hex in presets)
+            {
+                var colorBox = new Button
+                {
+                    Width = 22,
+                    Height = 22,
+                    Margin = new Thickness(3),
+                    Background = BrushFromHex(hex),
+                    BorderBrush = BrushFromHex("#4B5563"),
+                    BorderThickness = new Thickness(1),
+                    Cursor = Cursors.Hand,
+                    ToolTip = hex
+                };
+                colorBox.Click += (_, _) =>
+                {
+                    _config.AccentColor = hex;
+                    SaveConfig();
+                    ApplyCustomTheme();
+                    ColorPopup.IsOpen = false;
+                };
+                swatchGrid.Children.Add(colorBox);
+            }
+
+            var customRgbBtn = new Button
+            {
+                Content = "...",
+                Width = 22,
+                Height = 22,
+                Margin = new Thickness(3),
+                Background = BrushFromHex("#252A34"),
+                Foreground = BrushFromHex("#F3F4F6"),
+                BorderBrush = BrushFromHex("#4B5563"),
+                BorderThickness = new Thickness(1),
+                FontWeight = FontWeights.Bold,
+                Padding = new Thickness(0, -3, 0, 0),
+                Cursor = Cursors.Hand,
+                ToolTip = "Задать свой цвет по RGB"
+            };
+            customRgbBtn.Click += (_, _) =>
+            {
+                ColorPopup.IsOpen = false;
+                ShowCustomRgbDialog();
+            };
+            swatchGrid.Children.Add(customRgbBtn);
+
+            popupBorder.Child = swatchGrid;
+            ColorPopup.Child = popupBorder;
+
+            AccentBtn.Click += (_, _) => ColorPopup.IsOpen = !ColorPopup.IsOpen;
+
+            WallpaperBtn = new Button
             {
                 Content = "Обои",
                 Background = Brushes.Transparent,
                 Foreground = BrushFromHex("#9CA3AF"),
                 FontSize = 11,
-                Padding = new Thickness(7, 2, 7, 2),
+                Padding = new Thickness(7, 2, 4, 2),
                 BorderThickness = new Thickness(0),
                 Cursor = Cursors.Hand,
-                ToolTip = "ЛКМ: выбрать картинку на фон • ПКМ: сбросить обои"
+                ToolTip = "Выбрать картинку на фон"
             };
             WallpaperBtn.Click += (_, _) =>
             {
@@ -275,12 +374,27 @@ namespace BlitzVoiceManager
                     SetLog("Фоновое изображение установлено.");
                 }
             };
-            WallpaperBtn.MouseRightButtonUp += (_, _) =>
+
+            ClearWallpaperBtn = new Button
+            {
+                Content = "🗑",
+                Background = Brushes.Transparent,
+                Foreground = BrushFromHex("#EF4444"),
+                FontSize = 12,
+                Padding = new Thickness(3, 1, 6, 2),
+                BorderThickness = new Thickness(0),
+                Cursor = Cursors.Hand,
+                ToolTip = "Удалить обои и вернуть стандартный фон",
+                Visibility = !string.IsNullOrEmpty(_config.BackgroundImagePath) && File.Exists(_config.BackgroundImagePath)
+                    ? Visibility.Visible
+                    : Visibility.Collapsed
+            };
+            ClearWallpaperBtn.Click += (_, _) =>
             {
                 _config.BackgroundImagePath = "";
                 SaveConfig();
                 ApplyCustomTheme();
-                SetLog("Стандартный фон восстановлен.");
+                SetLog("Обои удалены, восстановлен стандартный фон.");
             };
 
             var infoBtn = new Button { Content = "?", Width = 30, Height = 28, Background = Brushes.Transparent, Foreground = BrushFromHex("#9CA3AF"), FontWeight = FontWeights.Bold, BorderThickness = new Thickness(0), Cursor = Cursors.Hand, ToolTip = "О программе и исходный код" };
@@ -292,8 +406,10 @@ namespace BlitzVoiceManager
 
             winBtns.Children.Add(ThemeBtn);
             winBtns.Children.Add(AccentBtn);
+            winBtns.Children.Add(ColorPopup);
             winBtns.Children.Add(WallpaperBtn);
-            winBtns.Children.Add(infoBtn);
+            winBtns.Children.Add(ClearWallpaperBtn);
+                        winBtns.Children.Add(infoBtn);
             winBtns.Children.Add(minBtn);
             winBtns.Children.Add(closeBtn);
 
@@ -352,7 +468,8 @@ namespace BlitzVoiceManager
 
             Grid.SetRow(ProfilesListBox, 1);
             leftGrid.Children.Add(ProfilesListBox);
-                        var bottomLeftStack = new StackPanel { Margin = new Thickness(0, 10, 0, 0) };
+
+            var bottomLeftStack = new StackPanel { Margin = new Thickness(0, 10, 0, 0) };
             SyncButton = MakeButton("↻ Обновить паки с GitHub", false, SyncGitHub_Click);
             SyncButton.Margin = new Thickness(0, 0, 0, 8);
             bottomLeftStack.Children.Add(SyncButton);
@@ -439,7 +556,7 @@ namespace BlitzVoiceManager
 
             var footer = new Border { Tag = "footer", Background = BrushFromHex("#161920"), CornerRadius = new CornerRadius(0, 0, 14, 14), Padding = new Thickness(18, 0, 18, 0) };
             var footerGrid = new Grid();
-            footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                        footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             footerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(120) });
 
             var logStack = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
@@ -473,6 +590,8 @@ namespace BlitzVoiceManager
             MainWindowBorder.Child = bgHostGrid;
             RootGrid.Children.Add(MainWindowBorder);
         }
+
+
 
 
         private void About_Click(object sender, RoutedEventArgs e)
@@ -914,7 +1033,6 @@ namespace BlitzVoiceManager
                     Padding = new Thickness(10, 8, 10, 8),
                     Child = rowGrid
                 };
-
 
                 var lbi = new ListBoxItem
                 {
@@ -1528,15 +1646,25 @@ namespace BlitzVoiceManager
             bool light = _config.IsLightTheme;
             string accent = string.IsNullOrWhiteSpace(_config.AccentColor) ? "#FF8C00" : _config.AccentColor;
 
-            ThemeBtn.Content = light ? "🌙" : "☀";
+            ThemeBtn.Content = MakeThemeIcon(light);
             AccentBtn.Foreground = BrushFromHex(accent);
             DownloadProgress.Foreground = BrushFromHex(accent);
             UpdateAppBtn.BorderBrush = BrushFromHex(accent);
             UpdateAppBtn.Foreground = BrushFromHex(accent);
 
+            if (ColorPopup?.Child is Border pb)
+            {
+                pb.Background = BrushFromHex(light ? "#FFFFFF" : "#1A1D24");
+                pb.BorderBrush = BrushFromHex(light ? "#D1D5DB" : "#353C4A");
+            }
+
             MainWindowBorder.BorderBrush = BrushFromHex(light ? "#D1D5DB" : "#2A2F3A");
 
-            if (!string.IsNullOrEmpty(_config.BackgroundImagePath) && File.Exists(_config.BackgroundImagePath))
+            bool hasWallpaper = !string.IsNullOrEmpty(_config.BackgroundImagePath) && File.Exists(_config.BackgroundImagePath);
+            if (ClearWallpaperBtn != null)
+                ClearWallpaperBtn.Visibility = hasWallpaper ? Visibility.Visible : Visibility.Collapsed;
+
+            if (hasWallpaper)
             {
                 try
                 {
@@ -1559,6 +1687,142 @@ namespace BlitzVoiceManager
             ApplyThemeRecursive(RootGrid, light, accent);
             RefreshProfilesList();
             UpdateStatusUI();
+        }
+
+        private void ShowCustomRgbDialog()
+        {
+            bool light = _config.IsLightTheme;
+            Color currentCol = (Color)ColorConverter.ConvertFromString(
+                string.IsNullOrWhiteSpace(_config.AccentColor) ? "#FF8C00" : _config.AccentColor);
+
+            var win = new Window
+            {
+                Width = 320,
+                Height = 200,
+                WindowStyle = WindowStyle.None,
+                AllowsTransparency = true,
+                Background = Brushes.Transparent,
+                WindowStartupLocation = WindowStartupLocation.CenterOwner,
+                Owner = this,
+                ResizeMode = ResizeMode.NoResize
+            };
+
+            var card = new Border
+            {
+                Background = BrushFromHex(light ? "#FFFFFF" : "#1A1D24"),
+                BorderBrush = BrushFromHex(light ? "#D1D5DB" : "#353C4A"),
+                BorderThickness = new Thickness(1.5),
+                CornerRadius = new CornerRadius(12),
+                Padding = new Thickness(18)
+            };
+
+            var stack = new StackPanel();
+            stack.Children.Add(new TextBlock
+            {
+                Text = "СВОЙ ЦВЕТ ПО RGB (0 – 255)",
+                Foreground = BrushFromHex(light ? "#111827" : "#F3F4F6"),
+                FontWeight = FontWeights.Bold,
+                FontSize = 12,
+                Margin = new Thickness(0, 0, 0, 12)
+            });
+
+            var previewBox = new Border
+            {
+                Height = 28,
+                CornerRadius = new CornerRadius(6),
+                Background = new SolidColorBrush(currentCol),
+                BorderBrush = BrushFromHex("#4B5563"),
+                BorderThickness = new Thickness(1),
+                Margin = new Thickness(0, 0, 0, 12)
+            };
+
+            TextBox MakeChannelBox(byte val) => new TextBox
+            {
+                Text = val.ToString(),
+                MaxLength = 3,
+                Height = 28,
+                FontSize = 13,
+                TextAlignment = TextAlignment.Center,
+                VerticalContentAlignment = VerticalAlignment.Center,
+                Background = BrushFromHex(light ? "#F3F4F6" : "#252A34"),
+                Foreground = BrushFromHex(light ? "#111827" : "#F3F4F6"),
+                BorderBrush = BrushFromHex("#4B5563"),
+                BorderThickness = new Thickness(1)
+            };
+
+            var rBox = MakeChannelBox(currentCol.R);
+            var gBox = MakeChannelBox(currentCol.G);
+            var bBox = MakeChannelBox(currentCol.B);
+
+            void UpdatePreview()
+            {
+                byte r = byte.TryParse(rBox.Text, out var rv) ? rv : (byte)0;
+                byte g = byte.TryParse(gBox.Text, out var gv) ? gv : (byte)0;
+                byte b = byte.TryParse(bBox.Text, out var bv) ? bv : (byte)0;
+                previewBox.Background = new SolidColorBrush(Color.FromRgb(r, g, b));
+            }
+
+            rBox.TextChanged += (_, _) => UpdatePreview();
+            gBox.TextChanged += (_, _) => UpdatePreview();
+            bBox.TextChanged += (_, _) => UpdatePreview();
+
+            var rgbGrid = new Grid { Margin = new Thickness(0, 0, 0, 14) };
+            for (int i = 0; i < 3; i++)
+            {
+                rgbGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                if (i < 2) rgbGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
+            }
+
+            StackPanel WrapWithLabel(string lbl, TextBox tb)
+            {
+                var sp = new StackPanel();
+                sp.Children.Add(new TextBlock { Text = lbl, Foreground = BrushFromHex("#9CA3AF"), FontSize = 10, HorizontalAlignment = HorizontalAlignment.Center, Margin = new Thickness(0, 0, 0, 2) });
+                sp.Children.Add(tb);
+                return sp;
+            }
+
+            var rWrap = WrapWithLabel("R", rBox);
+            var gWrap = WrapWithLabel("G", gBox);
+            var bWrap = WrapWithLabel("B", bBox);
+            Grid.SetColumn(rWrap, 0);
+            Grid.SetColumn(gWrap, 2);
+            Grid.SetColumn(bWrap, 4);
+            rgbGrid.Children.Add(rWrap);
+            rgbGrid.Children.Add(gWrap);
+            rgbGrid.Children.Add(bWrap);
+
+            stack.Children.Add(previewBox);
+            stack.Children.Add(rgbGrid);
+
+            var btns = new Grid();
+            btns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            btns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(8) });
+            btns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(95) });
+
+            var applyBtn = MakeButton("Применить", true, (_, _) =>
+            {
+                byte r = byte.TryParse(rBox.Text, out var rv) ? rv : (byte)255;
+                byte g = byte.TryParse(gBox.Text, out var gv) ? gv : (byte)140;
+                byte b = byte.TryParse(bBox.Text, out var bv) ? bv : (byte)0;
+                _config.AccentColor = $"#{r:X2}{g:X2}{b:X2}";
+                SaveConfig();
+                ApplyCustomTheme();
+                win.Close();
+            });
+            applyBtn.Padding = new Thickness(8, 6, 8, 6);
+
+            var cancelBtn = MakeButton("Отмена", false, (_, _) => win.Close());
+            cancelBtn.Padding = new Thickness(8, 6, 8, 6);
+
+            Grid.SetColumn(applyBtn, 0);
+            Grid.SetColumn(cancelBtn, 2);
+            btns.Children.Add(applyBtn);
+            btns.Children.Add(cancelBtn);
+            stack.Children.Add(btns);
+
+            card.Child = stack;
+            win.Content = card;
+            win.ShowDialog();
         }
 
         private void ApplyThemeRecursive(DependencyObject parent, bool light, string accent)
