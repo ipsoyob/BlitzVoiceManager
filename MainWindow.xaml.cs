@@ -36,6 +36,7 @@ namespace BlitzVoiceManager
         public long FileSizeBytes { get; set; }
         public string Sha256 { get; set; } = "";
         public string PreviewUrl { get; set; } = "";
+        public bool IsForBlitz { get; set; }
         public override string ToString() => IsOfficial ? $"★  {Name}" : Name;
     }
 
@@ -44,6 +45,7 @@ namespace BlitzVoiceManager
         public string name { get; set; } = "";
         public string url { get; set; } = "";
         public string preview_url { get; set; } = "";
+        public string source { get; set; } = "";
     }
 
     public class RemoteAppVersion
@@ -58,7 +60,7 @@ namespace BlitzVoiceManager
         private const string ManifestUrl = "https://github.com/ipsoyob/blitz-voice-packs/raw/main/packs.json";
         private static readonly HttpClient _http = new() { Timeout = TimeSpan.FromSeconds(25) };
 
-        private const string AppVersion = "1.3";
+        private const string AppVersion = "1.4";
         private const string AppVersionUrl = "https://github.com/ipsoyob/blitz-voice-packs/raw/refs/heads/main/app_version.json";
 
         private Button UpdateAppBtn = null!;
@@ -68,11 +70,21 @@ namespace BlitzVoiceManager
         private readonly string _profilesRoot;
         private readonly string _backupDir;
         private readonly string _officialDir;
+        private readonly string _forBlitzDir;
         private readonly string _customDir;
         private readonly string _configPath;
         private AppConfig _config = new();
 
         private ListBox ProfilesListBox = null!;
+        private string _activeTab = "author";
+        private Button TabAuthorBtn = null!;
+        private Button TabForBlitzBtn = null!;
+        private Border ForBlitzDisclaimerBanner = null!;
+        private Border SearchBoxBorder = null!;
+        private TextBox SearchBox = null!;
+        private TextBlock SearchPlaceholder = null!;
+        private TextBlock EmptySearchText = null!;
+
         private TextBlock GamePathText = null!;
         private TextBlock ActiveStatusText = null!;
         private TextBlock BackupBadgeText = null!;
@@ -104,12 +116,14 @@ namespace BlitzVoiceManager
             _profilesRoot = Path.Combine(_baseDir, "Profiles");
             _backupDir = Path.Combine(_profilesRoot, "_Original_Backup");
             _officialDir = Path.Combine(_profilesRoot, "Official");
+            _forBlitzDir = Path.Combine(_profilesRoot, "ForBlitz");
             _customDir = Path.Combine(_profilesRoot, "Custom");
             _configPath = Path.Combine(_baseDir, "config.json");
 
             Directory.CreateDirectory(_backupDir);
             Directory.CreateDirectory(_officialDir);
             Directory.CreateDirectory(_customDir);
+            Directory.CreateDirectory(_forBlitzDir);
 
             _previewsDir = Path.Combine(_profilesRoot, "_Previews");
             Directory.CreateDirectory(_previewsDir);
@@ -426,9 +440,14 @@ namespace BlitzVoiceManager
 
             var leftCard = new Border { Tag = "card", Background = BrushFromHex("#1A1D24"), BorderBrush = BrushFromHex("#2A2F3A"), BorderThickness = new Thickness(1), CornerRadius = new CornerRadius(10), Padding = new Thickness(14) };
             var leftGrid = new Grid();
-            leftGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-            leftGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-            leftGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            leftGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 0: Заголовок
+            leftGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 1: Вкладки
+            leftGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 2: Поиск
+            leftGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 3: Дисклеймер
+            leftGrid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) }); // 4: Список
+            leftGrid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto }); // 5: Нижние кнопки
+
+
 
             var libHeader = new Grid { Margin = new Thickness(2, 0, 0, 10) };
             libHeader.Children.Add(new TextBlock { Text = "БИБЛИОТЕКА ОЗВУЧЕК", Foreground = BrushFromHex("#9CA3AF"), FontWeight = FontWeights.Bold, FontSize = 11, VerticalAlignment = VerticalAlignment.Center });
@@ -437,6 +456,89 @@ namespace BlitzVoiceManager
             libHeader.Children.Add(openDirBtn);
             Grid.SetRow(libHeader, 0);
             leftGrid.Children.Add(libHeader);
+
+                        var tabsGrid = new Grid { Margin = new Thickness(0, 0, 0, 8) };
+            tabsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            tabsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
+            tabsGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+            TabAuthorBtn = MakeButton("⚡ Наши озвучки", true, (_, _) => SwitchTab("author"));
+            TabAuthorBtn.FontSize = 12;
+            TabAuthorBtn.Padding = new Thickness(8, 6, 8, 6);
+
+            TabForBlitzBtn = MakeButton("ForBlitz", false, (_, _) => SwitchTab("forblitz"));
+            TabForBlitzBtn.FontSize = 12;
+            TabForBlitzBtn.Padding = new Thickness(8, 6, 8, 6);
+
+            Grid.SetColumn(TabAuthorBtn, 0);
+            Grid.SetColumn(TabForBlitzBtn, 2);
+            tabsGrid.Children.Add(TabAuthorBtn);
+            tabsGrid.Children.Add(TabForBlitzBtn);
+            Grid.SetRow(tabsGrid, 1);
+            leftGrid.Children.Add(tabsGrid);
+
+                        SearchBoxBorder = new Border
+            {
+                Background = BrushFromHex("#222630"),
+                BorderBrush = BrushFromHex("#2E3440"),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(7),
+                Padding = new Thickness(9, 5, 9, 5),
+                Margin = new Thickness(0, 0, 0, 8)
+            };
+
+            var searchGrid = new Grid();
+            SearchPlaceholder = new TextBlock
+            {
+                Text = "🔍 Поиск озвучки...",
+                Foreground = BrushFromHex("#6B7280"),
+                FontSize = 12,
+                VerticalAlignment = VerticalAlignment.Center,
+                IsHitTestVisible = false
+            };
+
+            SearchBox = new TextBox
+            {
+                Background = Brushes.Transparent,
+                BorderThickness = new Thickness(0),
+                Foreground = BrushFromHex("#F3F4F6"),
+                CaretBrush = BrushFromHex("#FF8C00"),
+                FontSize = 12,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            SearchBox.TextChanged += (_, _) =>
+            {
+                SearchPlaceholder.Visibility = string.IsNullOrEmpty(SearchBox.Text) ? Visibility.Visible : Visibility.Collapsed;
+                RefreshProfilesList();
+            };
+
+            searchGrid.Children.Add(SearchPlaceholder);
+            searchGrid.Children.Add(SearchBox);
+            SearchBoxBorder.Child = searchGrid;
+            Grid.SetRow(SearchBoxBorder, 2);
+            leftGrid.Children.Add(SearchBoxBorder);
+
+
+            ForBlitzDisclaimerBanner = new Border
+            {
+                Background = BrushFromHex("#2A2117"),
+                BorderBrush = BrushFromHex("#78350F"),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(7),
+                Padding = new Thickness(9, 7, 9, 7),
+                Margin = new Thickness(0, 0, 0, 8),
+                Visibility = Visibility.Collapsed,
+                Child = new TextBlock
+                {
+                    Text = "⚠️ Моды взяты с ForBlitz от сторонних авторов. Автор проги не несёт ответственности за баги после обнов игры если что-то пойдёт не так, жми «Сток».",
+                    Foreground = BrushFromHex("#FBBF24"),
+                    FontSize = 10.5,
+                    TextWrapping = TextWrapping.Wrap
+                }
+            };
+            Grid.SetRow(ForBlitzDisclaimerBanner, 3);
+            leftGrid.Children.Add(ForBlitzDisclaimerBanner);
+
 
             ProfilesListBox = new ListBox { Background = Brushes.Transparent, BorderThickness = new Thickness(0), Foreground = BrushFromHex("#F3F4F6"), FontSize = 14 };
             ProfilesListBox.SelectionChanged += (_, _) =>
@@ -466,8 +568,20 @@ namespace BlitzVoiceManager
                 }
             };
 
-            Grid.SetRow(ProfilesListBox, 1);
+            Grid.SetRow(ProfilesListBox, 4);
             leftGrid.Children.Add(ProfilesListBox);
+            EmptySearchText = new TextBlock
+            {
+                Text = "Ничего не найдено",
+                Foreground = BrushFromHex("#6B7280"),
+                FontSize = 13,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center,
+                IsHitTestVisible = false,
+                Visibility = Visibility.Collapsed
+            };
+            Grid.SetRow(EmptySearchText, 4);
+            leftGrid.Children.Add(EmptySearchText);
 
             var bottomLeftStack = new StackPanel { Margin = new Thickness(0, 10, 0, 0) };
             SyncButton = MakeButton("↻ Обновить паки с GitHub", false, SyncGitHub_Click);
@@ -487,7 +601,7 @@ namespace BlitzVoiceManager
             bottomLeftBtns.Children.Add(DeleteButton);
             bottomLeftStack.Children.Add(bottomLeftBtns);
 
-            Grid.SetRow(bottomLeftStack, 2);
+            Grid.SetRow(bottomLeftStack, 5);
             leftGrid.Children.Add(bottomLeftStack);
 
             leftCard.Child = leftGrid;
@@ -820,6 +934,28 @@ namespace BlitzVoiceManager
             }
         }
 
+        private void SwitchTab(string tab)
+        {
+            _activeTab = tab;
+            string accent = string.IsNullOrWhiteSpace(_config.AccentColor) ? "#FF8C00" : _config.AccentColor;
+            bool light = _config.IsLightTheme;
+            bool isAuthor = _activeTab == "author";
+
+            TabAuthorBtn.Tag = isAuthor ? "accent" : "normal";
+            TabAuthorBtn.Background = BrushFromHex(isAuthor ? accent : (light ? "#E5E7EB" : "#252A34"));
+            TabAuthorBtn.BorderBrush = BrushFromHex(isAuthor ? accent : (light ? "#D1D5DB" : "#353C4A"));
+            TabAuthorBtn.Foreground = BrushFromHex(isAuthor ? "#121417" : (light ? "#111827" : "#F3F4F6"));
+
+            TabForBlitzBtn.Tag = !isAuthor ? "accent" : "normal";
+            TabForBlitzBtn.Background = BrushFromHex(!isAuthor ? accent : (light ? "#E5E7EB" : "#252A34"));
+            TabForBlitzBtn.BorderBrush = BrushFromHex(!isAuthor ? accent : (light ? "#D1D5DB" : "#353C4A"));
+            TabForBlitzBtn.Foreground = BrushFromHex(!isAuthor ? "#121417" : (light ? "#111827" : "#F3F4F6"));
+
+            ForBlitzDisclaimerBanner.Visibility = isAuthor ? Visibility.Collapsed : Visibility.Visible;
+            RefreshProfilesList();
+        }
+
+
         private bool TryMatchGameRoot(string folder, string[] targetExes)
         {
             foreach (var exe in targetExes)
@@ -894,7 +1030,7 @@ namespace BlitzVoiceManager
         private List<VoiceProfileItem> GetAllProfiles()
         {
             var list = new List<VoiceProfileItem>();
-            void ScanFolder(string root, bool isOfficial)
+            void ScanFolder(string root, bool isOfficial, bool isForBlitz)
             {
                 if (!Directory.Exists(root)) return;
                 foreach (var dir in Directory.GetDirectories(root).OrderBy(d => d))
@@ -907,13 +1043,15 @@ namespace BlitzVoiceManager
                         Name = Path.GetFileName(dir),
                         FolderPath = dir,
                         IsOfficial = isOfficial,
+                        IsForBlitz = isForBlitz,
                         FileSizeBytes = sig.Size,
                         Sha256 = sig.Hash
                     });
                 }
             }
-            ScanFolder(_officialDir, true);
-            ScanFolder(_customDir, false);
+            ScanFolder(_officialDir, true, false);
+            ScanFolder(_forBlitzDir, true, true);
+            ScanFolder(_customDir, false, false);
 
             return list
                 .OrderByDescending(p => _config.Favorites.Contains(p.Name))
@@ -926,7 +1064,18 @@ namespace BlitzVoiceManager
         {
             string? prevSelected = selectName ?? ((ProfilesListBox.SelectedItem as ListBoxItem)?.Tag is VoiceProfileItem cur ? cur.Name : null);
             ProfilesListBox.Items.Clear();
-            var profiles = GetAllProfiles();
+            var allProfiles = GetAllProfiles();
+            var profiles = _activeTab == "forblitz"
+                ? allProfiles.Where(p => p.IsForBlitz).ToList()
+                : allProfiles.Where(p => !p.IsForBlitz).ToList();
+            
+            string query = SearchBox?.Text?.Trim() ?? "";
+            if (!string.IsNullOrEmpty(query))
+            {
+                profiles = profiles
+                    .Where(p => p.Name.Contains(query, StringComparison.OrdinalIgnoreCase))
+                    .ToList();
+            }
 
             ListBoxItem? itemToSelect = null;
 
@@ -954,11 +1103,12 @@ namespace BlitzVoiceManager
                 };
                 badgeBorder.Child = new TextBlock
                 {
-                    Text = p.IsOfficial ? "ОФИЦ" : "МОД",
+                    Text = p.IsForBlitz ? "FORBLITZ" : (p.IsOfficial ? "ОФИЦ" : "МОД"),
                     Foreground = BrushFromHex(p.IsOfficial ? accent : "#9CA3AF"),
                     FontSize = 9,
                     FontWeight = FontWeights.Bold
                 };
+
                 Grid.SetColumn(badgeBorder, 0);
 
                 var titleText = new TextBlock
@@ -1049,14 +1199,22 @@ namespace BlitzVoiceManager
                 if (p.Name == prevSelected) itemToSelect = lbi;
             }
 
-            if (ProfilesListBox.Items.Count > 0)
+                        if (ProfilesListBox.Items.Count > 0)
             {
+                if (EmptySearchText != null) EmptySearchText.Visibility = Visibility.Collapsed;
                 ProfilesListBox.SelectedItem = itemToSelect ?? ProfilesListBox.Items[0];
                 InstallButton.IsEnabled = true;
             }
             else
             {
-                InstallButton.Content = "ДОБАВЬТЕ ОЗВУЧКУ В СПИСОК";
+                if (EmptySearchText != null)
+                {
+                    EmptySearchText.Text = string.IsNullOrWhiteSpace(SearchBox?.Text)
+                        ? "В этом разделе пока пусто"
+                        : $"По запросу «{SearchBox.Text.Trim()}» ничего не найдено";
+                    EmptySearchText.Visibility = Visibility.Visible;
+                }
+                InstallButton.Content = "ВЫБЕРИТЕ ОЗВУЧКУ В СПИСКЕ";
                 InstallButton.IsEnabled = false;
                 DeleteButton.Opacity = 0.35;
             }
@@ -1077,7 +1235,8 @@ namespace BlitzVoiceManager
                     if (!string.IsNullOrWhiteSpace(pack.preview_url))
                         _previewUrls[safeName] = pack.preview_url.Trim();
 
-                    string destFile = Path.Combine(_officialDir, safeName, "voiceover_crew.bnk.dvpl");
+                    bool isFb = string.Equals(pack.source?.Trim(), "forblitz", StringComparison.OrdinalIgnoreCase);
+                    string destFile = Path.Combine(isFb ? _forBlitzDir : _officialDir, safeName, "voiceover_crew.bnk.dvpl");
                     if (!File.Exists(destFile)) newCount++;
                 }
 
@@ -1136,8 +1295,11 @@ namespace BlitzVoiceManager
                     if (!string.IsNullOrWhiteSpace(pack.preview_url))
                     _previewUrls[safeName] = pack.preview_url.Trim();
 
-                    string packDir = Path.Combine(_officialDir, safeName);
+                    bool isFb = string.Equals(pack.source?.Trim(), "forblitz", StringComparison.OrdinalIgnoreCase);
+                    string packDir = Path.Combine(isFb ? _forBlitzDir : _officialDir, safeName);
                     string destFile = Path.Combine(packDir, "voiceover_crew.bnk.dvpl");
+
+
 
                     if (File.Exists(destFile))
                     {
@@ -1683,6 +1845,31 @@ namespace BlitzVoiceManager
                 MainWindowBorder.Background = BrushFromHex(light ? "#F3F4F6" : "#121417");
                 BgOverlayBorder.Background = Brushes.Transparent;
             }
+
+            if (TabAuthorBtn != null && TabForBlitzBtn != null)
+            {
+                bool isAuthor = _activeTab == "author";
+                TabAuthorBtn.Tag = isAuthor ? "accent" : "normal";
+                TabForBlitzBtn.Tag = !isAuthor ? "accent" : "normal";
+                ApplyThemeRecursive(TabAuthorBtn.Parent, light, accent);
+            }
+
+            if (ForBlitzDisclaimerBanner != null)
+            {
+                ForBlitzDisclaimerBanner.Background = BrushFromHex($"#26{accent.TrimStart('#')}");
+                ForBlitzDisclaimerBanner.BorderBrush = BrushFromHex(accent);
+                if (ForBlitzDisclaimerBanner.Child is TextBlock tb)
+                    tb.Foreground = BrushFromHex(light ? "#111827" : "#F3F4F6");
+            }
+
+            if (SearchBoxBorder != null && SearchBox != null)
+            {
+                SearchBoxBorder.Background = BrushFromHex(light ? "#F3F4F6" : "#222630");
+                SearchBoxBorder.BorderBrush = BrushFromHex(light ? "#D1D5DB" : "#2E3440");
+                SearchBox.Foreground = BrushFromHex(light ? "#111827" : "#F3F4F6");
+                SearchBox.CaretBrush = BrushFromHex(accent);
+            }
+
 
             ApplyThemeRecursive(RootGrid, light, accent);
             RefreshProfilesList();
