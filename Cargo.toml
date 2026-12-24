@@ -1,0 +1,29 @@
+[package]
+name = "blitz_voice_manager"
+version = "2.0.0"
+edition = "2021"
+
+[dependencies]
+eframe = "0.29"
+egui = "0.29"
+reqwest = { version = "0.12", features = ["blocking", "json", "native-tls"], default-features = false }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+hex = "0.4"
+rfd = "0.15"
+winreg = "0.52"
+open = "5.3"
+image = { version = "0.25", default-features = false, features = ["ico", "png"] }
+windows-sys = { version = "0.52", features = ["Win32_System_Threading", "Win32_System_Memory", "Win32_Media_Multimedia"] }
+
+rodio = { version = "0.19", default-features = false, features = ["symphonia-mp3", "symphonia-vorbis", "wav"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
+
+eframe = { version = "0.29", default-features = false, features = ["glow"] }
