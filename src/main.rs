@@ -8,9 +8,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const APP_VERSION: &str = "2.0";
+const APP_VERSION: &str = "2.1";
+const AD_CONFIG_URL: &str = "https://github.com/ipsoyob/blitz-voice-packs/raw/refs/heads/main/ad.json";
+const STATS_BANNER_BYTES: &[u8] = include_bytes!("../assets/stats_tank.png");
+const PROMO_BANNER_BYTES: &[u8] = include_bytes!("../assets/promo_collab.png");
 const MANIFEST_URL: &str = "https://github.com/ipsoyob/blitz-voice-packs/raw/refs/heads/main/packs.json";
 const VERSION_URL: &str = "https://github.com/ipsoyob/blitz-voice-packs/raw/refs/heads/main/app_version.json";
 const APP_ICON_BYTES: &[u8] = include_bytes!("../assets/app.ico");
@@ -59,6 +62,71 @@ struct RemoteAppVersion {
     #[serde(default)]
     exe_url: String,
 }
+
+#[derive(Deserialize, Clone, Debug)]
+struct PromoBannerData {
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default = "default_promo_badge")]
+    badge: String,
+    #[serde(default = "default_promo_title")]
+    title: String,
+    #[serde(default = "default_promo_btn")]
+    btn_text: String,
+    #[serde(default = "default_tg_url")]
+    url: String,
+    #[serde(default)]
+    image_url: String,
+    #[serde(default = "default_promo_hex")]
+    accent_hex: String,
+}
+
+#[derive(Deserialize, Clone, Debug)]
+struct RemoteAdConfig {
+    #[serde(default = "default_downloads")]
+    downloads_count: String,
+    #[serde(default = "default_ssd_pct")]
+    ssd_percent: u8,
+    #[serde(default = "default_tg_url")]
+    reviews_url: String,
+    #[serde(default)]
+    promo: PromoBannerData,
+}
+
+fn default_true() -> bool { true }
+fn default_promo_badge() -> String { "НА ЗАКАЗ".to_string() }
+fn default_promo_title() -> String { "Заказать свой\nпак озвучки от 200 ₽".to_string() }
+fn default_promo_btn() -> String { "Перейти →".to_string() }
+fn default_tg_url() -> String { "https://t.me/putin_blitz".to_string() }
+fn default_promo_hex() -> String { "#8B5CF6".to_string() }
+fn default_downloads() -> String { "0".to_string() }
+fn default_ssd_pct() -> u8 { 0 }
+
+impl Default for PromoBannerData {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            badge: default_promo_badge(),
+            title: default_promo_title(),
+            btn_text: default_promo_btn(),
+            url: default_tg_url(),
+            image_url: String::new(),
+            accent_hex: default_promo_hex(),
+        }
+    }
+}
+
+impl Default for RemoteAdConfig {
+    fn default() -> Self {
+        Self {
+            downloads_count: default_downloads(),
+            ssd_percent: default_ssd_pct(),
+            reviews_url: default_tg_url(),
+            promo: PromoBannerData::default(),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 struct VoiceProfileItem {
     name: String,
@@ -79,6 +147,9 @@ enum BgEvent {
     PreviewLoaded(Result<(String, PathBuf), String>),
     InstallFinished(Result<String, String>),
     UpdateFinished(Result<PathBuf, String>),
+    AdConfigLoaded(RemoteAdConfig),
+    PromoImageLoaded(Vec<u8>),
+    SsdPercentLoaded(u8),
 }
 
 struct BlitzVoiceApp {
@@ -110,9 +181,14 @@ struct BlitzVoiceApp {
     playing_name: Option<String>,
     audio_stream: Option<(rodio::OutputStream, rodio::OutputStreamHandle)>,
     audio_sink: Option<rodio::Sink>,
+    ad_config: RemoteAdConfig,
+    play_started_at: Option<Instant>,
+    play_duration: Duration,
+    stats_tex: Option<egui::TextureHandle>,
+    promo_tex: Option<egui::TextureHandle>,
 }
 impl BlitzVoiceApp {
-    fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("."));
         let base_dir = exe_path.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
         let profiles_root = base_dir.join("Profiles");
@@ -120,10 +196,13 @@ impl BlitzVoiceApp {
         let forblitz_dir = profiles_root.join("ForBlitz");
         let custom_dir = profiles_root.join("Custom");
         let _ = fs::create_dir_all(&custom_dir);
+        let _ = fs::remove_file(base_dir.join("BlitzVoiceManager.old.exe"));
         let _ = fs::create_dir_all(profiles_root.join("_Previews"));
         let _ = fs::create_dir_all(&official_dir);
         let _ = fs::create_dir_all(&forblitz_dir);
         let _ = fs::create_dir_all(&custom_dir);
+        let stats_tex = load_texture_from_bytes(&cc.egui_ctx, "stats_banner", STATS_BANNER_BYTES);
+        let promo_tex = load_texture_from_bytes(&cc.egui_ctx, "promo_banner", PROMO_BANNER_BYTES);
         let config_path = base_dir.join("config.json");
         let mut config: AppConfig = fs::read_to_string(&config_path)
             .ok()
@@ -167,6 +246,12 @@ impl BlitzVoiceApp {
             playing_name: None,
             audio_stream: None,
             audio_sink: None,
+            ad_config: RemoteAdConfig::default(),
+            play_started_at: None,
+            play_duration: Duration::from_secs(7),
+            stats_tex,
+            promo_tex,
+
         };
         app.save_config();
         app.rebuild_profiles();
@@ -205,6 +290,43 @@ impl BlitzVoiceApp {
                 .filter(|v| is_newer_version(&v.version, APP_VERSION));
             let _ = tx2.send(BgEvent::VersionChecked(info));
         });
+
+        let tx3 = self.tx.clone();
+        thread::spawn(move || {
+            let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+            let url = format!("{}?t={}", AD_CONFIG_URL, ts);
+            if let Ok(resp) = reqwest::blocking::get(&url) {
+                if let Ok(ad) = resp.json::<RemoteAdConfig>() {
+                    let img_url = ad.promo.image_url.trim().to_string();
+                    let _ = tx3.send(BgEvent::AdConfigLoaded(ad));
+                    if !img_url.is_empty() {
+                        if let Ok(img_resp) = reqwest::blocking::get(&img_url) {
+                            if let Ok(bytes) = img_resp.bytes() {
+                                let _ = tx3.send(BgEvent::PromoImageLoaded(bytes.to_vec()));
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let tx4 = self.tx.clone();
+        thread::spawn(move || {
+            if let Ok(resp) = reqwest::blocking::Client::builder()
+                .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64)")
+                .build()
+                .and_then(|c| c.get("https://yoomoney.ru/fundraise/1MC7V66STTN.261224").send())
+            {
+                if let Ok(body) = resp.text() {
+                    if let Some(pct) = parse_yoomoney_percent(&body) {
+                        let _ = tx4.send(BgEvent::SsdPercentLoaded(pct));
+                    }
+                }
+            }
+        });
+
+
+
     }
 
     fn rebuild_profiles(&mut self) {
@@ -476,14 +598,19 @@ impl BlitzVoiceApp {
             if let Ok(pair) = rodio::OutputStream::try_default() {
                 self.audio_stream = Some(pair);
             }
-        }
+        }   
         if let Some((_, handle)) = &self.audio_stream {
             if let Ok(file) = fs::File::open(cache_file) {
                 if let Ok(source) = rodio::Decoder::new(std::io::BufReader::new(file)) {
+                    use rodio::Source;
+                    let dur = source.total_duration().unwrap_or(Duration::from_secs(7));
+                    // ... после self.playing_name = Some(name.to_string())
                     if let Ok(sink) = rodio::Sink::try_new(handle) {
                         sink.append(source);
                         self.audio_sink = Some(sink);
                         self.playing_name = Some(name.to_string());
+                        self.play_started_at = Some(Instant::now());
+                        self.play_duration = dur.max(Duration::from_secs(1));
                         self.set_status(&format!("Играет пример: {}", name), false);
                         return;
                     }
@@ -521,6 +648,21 @@ impl eframe::App for BlitzVoiceApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
+                
+                BgEvent::AdConfigLoaded(ad) => {
+                    self.ad_config = ad;
+                }
+                BgEvent::PromoImageLoaded(bytes) => {
+                    if let Some(tex) = load_texture_from_bytes(ctx, "promo_banner_remote", &bytes) {
+                        self.promo_tex = Some(tex);
+                    }
+                }
+
+                BgEvent::SsdPercentLoaded(pct) => {
+                    self.ad_config.ssd_percent = pct;
+                }
+
+
                 BgEvent::PacksLoaded(Ok(list)) => {
                     self.remote_packs = list;
                     self.rebuild_profiles();
@@ -561,22 +703,17 @@ impl eframe::App for BlitzVoiceApp {
                 BgEvent::UpdateFinished(Ok(new_exe)) => {
                     self.download_progress = None;
                     if let Ok(cur_exe) = std::env::current_exe() {
-                        let bat_path = self.base_dir.join("_update.bat");
-                        let cur_name = cur_exe.file_name().unwrap_or_default().to_string_lossy();
-                        let bat_script = format!(
-                            "@echo off\r\ntimeout /t 2 /nobreak > nul\r\nmove /y \"{}\" \"{}\"\r\nstart \"\" \"{}\"\r\ndel \"%~f0\"\r\n",
-                            new_exe.display(),
-                            cur_exe.display(),
-                            cur_name
-                        );
-                        if fs::write(&bat_path, bat_script).is_ok() {
-                            let _ = std::process::Command::new("cmd")
-                                .args(["/C", &bat_path.to_string_lossy()])
-                                .spawn();
-                            std::process::exit(0);
-                        }
+                    let old_exe = cur_exe.with_extension("old.exe");
+                    let _ = fs::remove_file(&old_exe);
+                    if fs::rename(&cur_exe, &old_exe).is_ok() {
+                        if fs::rename(&new_exe, &cur_exe).is_ok() {
+                        let _ = std::process::Command::new(&cur_exe).spawn();
+                        std::process::exit(0);
                     }
                 }
+                }
+                }
+
                 BgEvent::UpdateFinished(Err(e)) => {
                     self.is_busy = false;
                     self.download_progress = None;
@@ -584,6 +721,18 @@ impl eframe::App for BlitzVoiceApp {
                 }
             }
         }
+        if let Some(sink) = &self.audio_sink {
+            if sink.empty() {
+                self.playing_name = None;
+                self.play_started_at = None;
+                self.audio_sink = None;
+                self.set_status("Готов к работе. Выбери озвучку из списка слева.", false);
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(80));
+            }
+        }
+
+
         let accent = parse_hex_color(&self.config.accent_color);
         let light = self.config.is_light_theme;
         let bg_main = if light { egui::Color32::from_rgb(243, 244, 246) } else { egui::Color32::from_rgb(18, 20, 23) };
@@ -592,7 +741,7 @@ impl eframe::App for BlitzVoiceApp {
         let bg_card = if light { egui::Color32::WHITE } else { egui::Color32::from_rgb(26, 29, 36) };
         let bg_elem = if light { egui::Color32::from_rgb(229, 231, 235) } else { egui::Color32::from_rgb(37, 42, 52) };
         let border_col = if light { egui::Color32::from_rgb(209, 213, 219) } else { egui::Color32::from_rgb(42, 47, 58) };
-        let text_main = if light { egui::Color32::from_rgb(17, 24, 39) } else { egui::Color32::from_rgb(243, 244, 246) };
+        let text_main = if light { egui::Color32::from_rgb(17, 24, 39) } else { egui::Color32::from_rgb(229, 231, 235) };
         let text_muted = egui::Color32::from_rgb(156, 163, 175);
         let mut visuals = if light { egui::Visuals::light() } else { egui::Visuals::dark() };
         visuals.panel_fill = bg_main;
@@ -630,7 +779,6 @@ impl eframe::App for BlitzVoiceApp {
                         let _ = open_url(concat!("https://t.me/putin_blitz"));
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.add_space(64.0);
                         ui.spacing_mut().item_spacing.x = 8.0;
                         if ui.add(egui::Button::new(egui::RichText::new(" × ").size(15.0).strong().color(text_muted)).frame(false)).clicked() {
                             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -660,6 +808,17 @@ impl eframe::App for BlitzVoiceApp {
                                 self.trigger_self_update(upd, ctx.clone());
                             }
                         }
+                        else {
+                            egui::Frame::none()
+                                .fill(bg_elem)
+                                .stroke(egui::Stroke::new(1.0, border_col))
+                                .rounding(6.0)
+                                .inner_margin(egui::Margin::symmetric(9.0, 3.0))
+                                .show(ui, |ui| {
+                                    ui.label(egui::RichText::new(format!("v{}", APP_VERSION)).size(11.5).strong().color(text_main));
+                                });
+                        }
+
 
                     });
                 });
@@ -741,17 +900,17 @@ impl eframe::App for BlitzVoiceApp {
                 .collapsible(false)
                 .resizable(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .fixed_size(egui::vec2(380.0, 215.0))
+                .fixed_size(egui::vec2(380.0, 235.0))
                 .frame(egui::Frame::none().fill(bg_card).stroke(egui::Stroke::new(1.0, border_col)).rounding(12.0).inner_margin(20.0))
                 .order(egui::Order::Tooltip)
                 .show(ctx, |ui| {
                     ui.label(egui::RichText::new("СВОЙ ЦВЕТ ПО RGB (0 – 255)").size(13.0).strong().color(text_main));
-                    ui.add_space(12.0);
+                    ui.add_space(9.0);
 
                     let (rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 28.0), egui::Sense::hover());
                     ui.painter().rect_filled(rect, 7.0, preview_col);
 
-                    ui.add_space(12.0);
+                    ui.add_space(9.0);
 
                     ui.columns(3, |cols| {
                         let fields = [
@@ -819,63 +978,68 @@ impl eframe::App for BlitzVoiceApp {
                     }
                 });
 
-            egui::Window::new("about_modal")
-                .title_bar(false)
-                .collapsible(false)
-                .resizable(false)
-                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .fixed_size(egui::vec2(440.0, 230.0))
-                .frame(egui::Frame::none().fill(bg_card).stroke(egui::Stroke::new(1.0, border_col)).rounding(12.0).inner_margin(22.0))
+                        let modal_rect = egui::Rect::from_center_size(screen_rect.center(), egui::vec2(450.0, 240.0));
+            egui::Area::new(egui::Id::new("about_modal_area"))
+                .fixed_pos(modal_rect.min)
                 .order(egui::Order::Tooltip)
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("⚡ О ПРОГРАММЕ: BLITZ VOICE MANAGER").size(14.5).strong().color(accent));
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.add(egui::Button::new(egui::RichText::new(" × ").size(16.0).strong().color(text_muted)).frame(false)).clicked() {
-                                self.show_help = false;
+                    egui::Frame::none()
+                        .fill(bg_card)
+                        .stroke(egui::Stroke::new(1.0, border_col))
+                        .rounding(12.0)
+                        .inner_margin(22.0)
+                        .show(ui, |ui| {
+                            ui.set_width(406.0);
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new("⚡ О ПРОГРАММЕ: BLITZ VOICE MANAGER").size(14.5).strong().color(accent));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.add(egui::Button::new(egui::RichText::new(" × ").size(16.0).strong().color(text_muted)).frame(false)).clicked() {
+                                        self.show_help = false;
+                                    }
+                                });
+                            });
+                            ui.add_space(10.0);
+                            ui.label(egui::RichText::new(format!("Версия {} • Автор: @putin_blitz", APP_VERSION)).size(13.0).color(text_muted));
+                            ui.add_space(14.0);
+                            for line in [
+                                "• Хранит оригинальную озвучку для отката в один клик.",
+                                "• Сверяет файлы по размеру и SHA-256 без лишней перезаписи.",
+                                "• Проверяет обновы в фоне и скачивает новые паки с GitHub.",
+                            ] {
+                                ui.label(egui::RichText::new(line).size(12.5).color(text_main));
+                                ui.add_space(5.0);
                             }
+                            ui.add_space(16.0);
+                            ui.horizontal(|ui| {
+                                let btn_w = (ui.available_width() - 10.0) * 0.5;
+                                let gh_btn = egui::Button::new(egui::RichText::new("Открыть GitHub").size(13.0).strong().color(egui::Color32::from_rgb(18, 20, 23)))
+                                    .fill(accent)
+                                    .rounding(7.0)
+                                    .min_size(egui::vec2(btn_w, 38.0));
+                                if ui.add(gh_btn).clicked() {
+                                    open_url("https://github.com/ipsoyob/BlitzVoiceManager");
+                                }
+                                let close_btn = egui::Button::new(egui::RichText::new("Закрыть").size(13.0).strong().color(text_main))
+                                    .fill(bg_elem)
+                                    .rounding(7.0)
+                                    .min_size(egui::vec2(btn_w, 38.0));
+                                if ui.add(close_btn).clicked() {
+                                    self.show_help = false;
+                                }
+                            });
                         });
-                    });
-                    ui.add_space(10.0);
-                    ui.label(egui::RichText::new(format!("Версия {} • Автор: @putin_blitz", APP_VERSION)).size(13.0).color(text_muted));
-                    ui.add_space(14.0);
-                    for line in [
-                        "• Хранит оригинальную озвучку для отката в один клик.",
-                        "• Сверяет файлы по размеру и SHA-256 без лишней перезаписи.",
-                        "• Проверяет обновы в фоне и скачивает новые паки напрямую с GitHub.",
-                    ] {
-                        ui.label(egui::RichText::new(line).size(12.5).color(text_main));
-                        ui.add_space(5.0);
-                    }
-                    ui.add_space(16.0);
-                    ui.horizontal(|ui| {
-                        let btn_w = (ui.available_width() - 10.0) * 0.5;
-                        let gh_btn = egui::Button::new(egui::RichText::new("Открыть GitHub").size(13.0).strong().color(egui::Color32::from_rgb(18, 20, 23)))
-                            .fill(accent)
-                            .rounding(7.0)
-                            .min_size(egui::vec2(btn_w, 38.0));
-                        if ui.add(gh_btn).clicked() {
-                            open_url(concat!("https://github.com/ipsoyob/BlitzVoiceManager"));
-                        }
-                        let close_btn = egui::Button::new(egui::RichText::new("Закрыть").size(13.0).strong().color(text_main))
-                            .fill(bg_elem)
-                            .rounding(7.0)
-                            .min_size(egui::vec2(btn_w, 38.0));
-                        if ui.add(close_btn).clicked() {
-                            self.show_help = false;
-                        }
-                    });
                 });
+
         }
 
             });
 
             egui::TopBottomPanel::bottom("bottom_status")
-            .frame(egui::Frame::none().fill(bg_footer).inner_margin(egui::Margin::symmetric(18.0, 10.0)))
+            .frame(egui::Frame::none().fill(bg_footer).inner_margin(egui::Margin::symmetric(18.0, 9.0)))
             .show(ctx, |ui| {
                 if let Some(progress) = self.download_progress {
                     let bar_rect = egui::Rect::from_min_size(
-                        ui.min_rect().min - egui::vec2(18.0, 10.0),
+                        ui.min_rect().min - egui::vec2(18.0, 9.0),
                         egui::vec2(ui.available_width() + 36.0, 3.0),
                     );
                     ui.painter().rect_filled(bar_rect, 0.0, border_col);
@@ -893,23 +1057,70 @@ impl eframe::App for BlitzVoiceApp {
                     } else {
                         self.status_text.clone()
                     };
-                    ui.label(egui::RichText::new(label_txt).size(12.0).color(st_col));
-                        if ui.add(egui::Label::new(egui::RichText::new("t.me/putin_blitz").size(12.0).color(text_muted)).sense(egui::Sense::click())).clicked() {
-                            let _ = open_url(concat!("https://t.me/putin_blitz"));
-                        }
-                        ui.add_space(12.0);
-                        let donate_btn = egui::Button::new(
-                            egui::RichText::new("💾 На новый SSD").size(11.5).strong().color(accent),
-                        )
-                        .fill(accent.linear_multiply(0.15))
-                        .stroke(egui::Stroke::new(1.0, accent))
-                        .rounding(6.0);
-                        if ui.add(donate_btn).on_hover_text("Поддержать автора на новый SSD для хранения и создания озвучек").clicked() {
-                            open_url(concat!("https://yoomoney.ru/fundraise/1MC7V66STTN.261224"));
+
+                    let left_w = (ui.available_width() - 485.0).max(120.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(left_w, 22.0),
+                        egui::Layout::left_to_right(egui::Align::Center),
+
+                        |ui| {
+                            ui.add(egui::Label::new(egui::RichText::new(label_txt).size(11.5).color(st_col)).truncate());
+                        },
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+
+                        egui::Frame::none()
+                            .fill(bg_elem)
+                            .stroke(egui::Stroke::new(1.0, border_col))
+                            .rounding(6.0)
+                            .inner_margin(egui::Margin::symmetric(8.0, 3.0))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    ui.label(egui::RichText::new("●").size(10.0).color(egui::Color32::from_rgb(16, 185, 129)));
+                                    ui.label(egui::RichText::new(format!("v{} • Актуально", APP_VERSION)).size(11.0).color(text_muted));
+                                });
+                            });
+
+                        let share_btn = egui::Button::new(egui::RichText::new("🔗 Поделиться с другом").size(11.5).color(text_main))
+                            .fill(bg_elem)
+                            .stroke(egui::Stroke::new(1.0, border_col))
+                            .rounding(6.0);
+                        if ui.add(share_btn).on_hover_text("Скопировать приглашение со ссылкой для друга").clicked() {
+                            ctx.copy_text("Зацени прогу с озвучками для Tanks Blitz в 1 клик (160+ паков + без цензуры): https://ipsoyob.github.io (ТГК: https://t.me/putin_blitz)".to_string());
+                            self.set_status("Ссылка скопирована! Отправь её другу.", false);
                         }
 
+                        if ui.add(egui::Label::new(egui::RichText::new("t.me/putin_blitz").size(11.5).color(text_muted)).sense(egui::Sense::click())).clicked() {
+                            open_url("https://t.me/putin_blitz");
+                        }
+
+                        let ssd_pct = self.ad_config.ssd_percent.min(100);
+                        let ssd_label = format!("💾 На новый SSD • {}%", ssd_pct);
+                        let donate_btn = egui::Button::new(
+                            egui::RichText::new(ssd_label).size(11.5).strong().color(accent),
+                        )
+                        .fill(accent.linear_multiply(0.16))
+                        .stroke(egui::Stroke::new(1.0, accent))
+                        .rounding(6.0);
+                        let resp = ui.add(donate_btn).on_hover_text("Поддержать автора на новый SSD");
+                        if ssd_pct > 0 {
+                            let prog_w = (resp.rect.width() - 4.0) * (ssd_pct as f32 / 100.0);
+                            let prog_rect = egui::Rect::from_min_size(
+                                egui::pos2(resp.rect.min.x + 2.0, resp.rect.max.y - 3.0),
+                                egui::vec2(prog_w.max(0.0), 2.5),
+                            );
+                            ui.painter().rect_filled(prog_rect, 2.0, accent);
+                        }
+                        if resp.clicked() {
+                            open_url("https://yoomoney.ru/fundraise/1MC7V66STTN.261224");
+                        }
+                    });
                 });
-                });
+            });
+
 
             egui::CentralPanel::default()
             .frame(egui::Frame::none().fill(bg_main).inner_margin(egui::Margin::symmetric(18.0, 14.0)))
@@ -940,6 +1151,45 @@ impl eframe::App for BlitzVoiceApp {
                             });
                         });
                         ui.add_space(8.0);
+
+                        let stats_h = 62.0;
+                        let (stats_rect, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), stats_h), egui::Sense::hover());
+                        ui.painter().rect_filled(stats_rect, 8.0, bg_elem);
+                        if let Some(tex) = &self.stats_tex {
+                            paint_cover_texture(ui.painter(), tex, stats_rect, 8.0, egui::Color32::WHITE);
+                            if light {
+                                ui.painter().rect_filled(stats_rect, 8.0, egui::Color32::from_rgba_unmultiplied(18, 20, 26, 175));
+                            }
+                        }
+                        ui.painter().rect_stroke(stats_rect, 8.0, egui::Stroke::new(1.0, border_col));
+
+                        let packs_cnt = self.profiles.len();
+                        let favs_cnt = self.config.favorites.len();
+
+                        ui.allocate_new_ui(egui::UiBuilder::new().max_rect(stats_rect.shrink2(egui::vec2(14.0, 6.0))), |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 28.0;
+                                let cols = [
+                                    ("🎵", format!("{}", packs_cnt), "Паков в базе", accent),
+                                    ("♡", format!("{}", favs_cnt), "В избранном", egui::Color32::from_rgb(248, 113, 113)),
+                                ];
+                                for (ico, num, lbl, col) in cols {
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 1.0;
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing.x = 5.0;
+                                            ui.label(egui::RichText::new(ico).size(13.5).color(col));
+                                            ui.label(egui::RichText::new(num).size(15.5).strong().color(egui::Color32::WHITE));
+                                        });
+                                        ui.label(egui::RichText::new(lbl).size(10.5).color(egui::Color32::from_rgb(209, 213, 219)));
+                                    });
+                                }
+                            });
+                        });
+
+                        ui.advance_cursor_after_rect(stats_rect);
+                        ui.add_space(10.0);
+
                         let tab_w = (ui.available_width() - 6.0) * 0.5;
                         ui.horizontal(|ui| {
                             let t0_fill = if self.active_tab == 0 { accent } else { bg_elem };
@@ -954,18 +1204,51 @@ impl eframe::App for BlitzVoiceApp {
                             }
                         });
                         ui.add_space(8.0);
+                        
+                                                ui.add_space(8.0);
                         egui::Frame::none().fill(bg_elem).rounding(8.0).inner_margin(egui::Margin::symmetric(10.0, 6.0)).show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(egui::RichText::new("🔍").color(text_muted));
                                 ui.add(egui::TextEdit::singleline(&mut self.search_query).frame(false).hint_text("Поиск озвучки...").desired_width(f32::INFINITY));
                             });
                         });
+
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 5.0;
+                            let selected_item = self.selected_name.as_ref().and_then(|n| self.profiles.iter().find(|p| &p.name == n)).cloned();
+                            let can_del = selected_item.as_ref().map(|i| i.is_downloaded).unwrap_or(false);
+
+                            if ui.add(egui::Button::new(egui::RichText::new("+ Свой (.dvpl)").size(11.5).color(text_main)).fill(bg_elem).rounding(7.0).min_size(egui::vec2(118.0, 28.0))).clicked() {
+                                self.import_custom_mod();
+                            }
+
+                            let del_btn = egui::Button::new(egui::RichText::new("×").size(13.0).color(if can_del { text_main } else { text_muted }))
+                                .fill(bg_elem)
+                                .rounding(7.0)
+                                .min_size(egui::vec2(28.0, 28.0));
+                            if ui.add_enabled(can_del, del_btn).on_hover_text("Удалить локальный файл выбранной озвучки").clicked() {
+                                if let Some(it) = selected_item {
+                                    let _ = fs::remove_dir_all(&it.folder_path);
+                                    self.rebuild_profiles();
+                                    self.set_status(&format!("Локальный файл «{}» удалён", it.name), false);
+                                }
+                            }
+
+                            let upd_w = ui.available_width();
+                            if ui.add(egui::Button::new(egui::RichText::new("↻ Обновить с GitHub").size(11.5).strong().color(text_main)).fill(bg_elem).rounding(7.0).min_size(egui::vec2(upd_w, 28.0))).clicked() {
+                                self.set_status("Обновляю список с GitHub...", false);
+                                self.fetch_remote_data();
+                            }
+                        });
+
                         if self.active_tab == 1 {
                             ui.add_space(8.0);
                             egui::Frame::none().fill(accent.linear_multiply(0.15)).stroke(egui::Stroke::new(1.0, accent)).rounding(7.0).inner_margin(egui::Margin::symmetric(9.0, 7.0)).show(ui, |ui| {
                                 ui.label(egui::RichText::new("⚠ Моды взяты с ForBlitz от сторонних авторов. Автор проги не несёт ответственности за баги после обнов игры если что-то пойдёт не так, жми «Сток».").size(10.5).color(text_main));
                             });
                         }
+
                         ui.add_space(8.0);
                         let query = self.search_query.trim().to_lowercase();
                         let filtered: Vec<VoiceProfileItem> = self.profiles.iter()
@@ -973,7 +1256,10 @@ impl eframe::App for BlitzVoiceApp {
                             .filter(|p| query.is_empty() || p.name.to_lowercase().contains(&query))
                             .cloned()
                             .collect();
-                        let scroll_h = (ui.available_height() - 92.0).max(180.0);
+
+                        let bottom_reserved = if self.playing_name.is_some() { 56.0 } else { 4.0 };
+                        let scroll_h = (ui.available_height() - bottom_reserved).max(120.0);
+
                         egui::ScrollArea::vertical().max_height(scroll_h).auto_shrink([false, false]).show(ui, |ui| {
                             if filtered.is_empty() {
                                 ui.add_space(40.0);
@@ -989,7 +1275,7 @@ impl eframe::App for BlitzVoiceApp {
                                 let item_fill = if light { egui::Color32::from_rgb(243, 244, 246) } else { egui::Color32::from_rgb(34, 38, 48) };
                                 egui::Frame::none().fill(item_fill).stroke(item_stroke).rounding(8.0).inner_margin(egui::Margin::symmetric(8.0, 6.0)).show(ui, |ui| {
                                     ui.horizontal(|ui| {
-                                                                                let badge_txt = if item.is_for_blitz {
+                                        let badge_txt = if item.is_for_blitz {
                                             if item.is_downloaded { "FORBLITZ ✓" } else { "FORBLITZ" }
                                         } else if item.is_official {
                                             if item.is_downloaded { "ОФИЦ ✓" } else { "ОФИЦ" }
@@ -1032,13 +1318,15 @@ impl eframe::App for BlitzVoiceApp {
                                         if !item.page_url.is_empty() { right_icons_w += 28.0; }
                                         if !item.preview_url.is_empty() { right_icons_w += 24.0; }
                                         let text_max_w = (ui.available_width() - right_icons_w).max(60.0);
-                                                                                let (rect, resp) = ui.allocate_exact_size(
+                                        let (rect, resp) = ui.allocate_exact_size(
                                             egui::vec2(text_max_w, 22.0),
                                             egui::Sense::click(),
                                         );
+                                        
                                         if resp.clicked() {
                                             self.selected_name = Some(item.name.clone());
                                         }
+
                                         ui.allocate_new_ui(
                                             egui::UiBuilder::new().max_rect(rect),
 
@@ -1072,11 +1360,11 @@ impl eframe::App for BlitzVoiceApp {
                                             if !item.page_url.is_empty() {
                                                 let web_btn = egui::Button::new(egui::RichText::new("↗").size(12.5).strong().color(text_main)).fill(bg_elem).stroke(egui::Stroke::new(1.0_f32, border_col)).rounding(4.0).min_size(egui::vec2(23.0, 21.0));
                                                 if ui.add(web_btn).on_hover_text("Открыть страницу мода на ForBlitz").clicked() {
-                                                open_url(&item.page_url);
+                                                    open_url(&item.page_url);
                                                 }
                                             }
 
-                                                if !item.preview_url.is_empty() {
+                                            if !item.preview_url.is_empty() {
                                                 let is_playing = self.playing_name.as_deref() == Some(&item.name);
                                                 let play_icon = if is_playing { "⏹" } else { "▶" };
                                                 let play_col = if is_playing { badge_accent } else { text_muted };
@@ -1084,37 +1372,56 @@ impl eframe::App for BlitzVoiceApp {
                                                     self.toggle_preview(item, ctx.clone());
                                                 }
                                             }
-
-
                                         });
                                     });
                                 });
                                 ui.add_space(4.0);
                             }
                         });
-                        ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
-                                                        ui.horizontal(|ui| {
-                                let selected_item = self.selected_name.as_ref().and_then(|n| self.profiles.iter().find(|p| &p.name == n)).cloned();
-                                let can_del = selected_item.as_ref().map(|i| i.is_downloaded).unwrap_or(false);
-                                let add_w = ui.available_width() - 42.0;
-                                if ui.add(egui::Button::new(egui::RichText::new("+ Добавить свой мод (.dvpl)").size(12.5).color(text_main)).fill(bg_elem).rounding(8.0).min_size(egui::vec2(add_w, 34.0))).clicked() {
-                                    self.import_custom_mod();
-                                }
-                                let del_btn = egui::Button::new(egui::RichText::new("×").size(13.0).color(if can_del { text_main } else { text_muted })).fill(bg_elem).rounding(8.0).min_size(egui::vec2(36.0, 34.0));
-                                if ui.add_enabled(can_del, del_btn).on_hover_text("Удалить локальный файл выбранной озвучки").clicked() {
-                                    if let Some(it) = selected_item {
-                                        let _ = fs::remove_dir_all(&it.folder_path);
-                                        self.rebuild_profiles();
-                                        self.set_status(&format!("Локальный файл «{}» удалён", it.name), false);
-                                    }
-                                }
+
+                        if let Some(playing) = self.playing_name.clone() {
+                            ui.with_layout(egui::Layout::bottom_up(egui::Align::Center), |ui| {
+                                egui::Frame::none()
+                                    .fill(bg_elem)
+                                    .stroke(egui::Stroke::new(1.0, accent.linear_multiply(0.55)))
+                                    .rounding(8.0)
+                                    .inner_margin(egui::Margin::symmetric(10.0, 7.0))
+                                    .show(ui, |ui| {
+                                        ui.horizontal(|ui| {
+                                            let stop_btn = egui::Button::new(egui::RichText::new("⏹").size(11.0).strong().color(on_accent_text))
+                                                .fill(accent)
+                                                .rounding(12.0)
+                                                .min_size(egui::vec2(24.0, 24.0));
+                                            if ui.add(stop_btn).clicked() {
+                                                if let Some(sink) = self.audio_sink.take() {
+                                                    sink.stop();
+                                                }
+                                                self.playing_name = None;
+                                                self.play_started_at = None;
+                                                self.set_status("Предпрослушка остановлена.", false);
+                                            }
+                                            ui.vertical(|ui| {
+                                                ui.spacing_mut().item_spacing.y = 3.0;
+                                                let elapsed = self.play_started_at.map(|t| t.elapsed()).unwrap_or_default();
+                                                let total_s = self.play_duration.as_secs().max(1);
+                                                let cur_s = elapsed.as_secs().min(total_s);
+                                                let frac = (elapsed.as_secs_f32() / self.play_duration.as_secs_f32()).clamp(0.0, 1.0);
+                                                ui.horizontal(|ui| {
+                                                    ui.add(egui::Label::new(egui::RichText::new(format!("{} — Пример", playing)).size(11.0).strong().color(text_main)).truncate());
+                                                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                                        ui.label(egui::RichText::new(format!("{:02}:{:02} / {:02}:{:02}", cur_s / 60, cur_s % 60, total_s / 60, total_s % 60)).size(10.0).color(text_muted));
+                                                    });
+                                                });
+                                                let (bar_r, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 3.5), egui::Sense::hover());
+                                                ui.painter().rect_filled(bar_r, 2.0, border_col);
+                                                let fill_r = egui::Rect::from_min_size(bar_r.min, egui::vec2(bar_r.width() * frac, 3.5));
+                                                ui.painter().rect_filled(fill_r, 2.0, accent);
+                                            });
+                                        });
+                                    });
                             });
-                            ui.add_space(6.0);
-                            if ui.add(egui::Button::new(egui::RichText::new("↻ Обновить паки с GitHub").size(12.5).strong().color(text_main)).fill(bg_elem).rounding(8.0).min_size(egui::vec2(ui.available_width(), 34.0))).clicked() {
-                                self.set_status("Обновляю список с GitHub...", false);
-                                self.fetch_remote_data();
-                            }
-                        });
+                        }
+
                     });
                 });
 
@@ -1125,8 +1432,6 @@ impl eframe::App for BlitzVoiceApp {
                         egui::Layout::top_down(egui::Align::Min),
 
                         |ui| {
-
-
                         egui::Frame::none().fill(bg_card).stroke(egui::Stroke::new(1.0_f32, border_col)).rounding(10.0).inner_margin(14.0).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.label(egui::RichText::new("ПАПКА ИГРЫ (TANKS BLITZ / WOT BLITZ)").size(11.0).strong().color(text_muted));
@@ -1155,7 +1460,7 @@ impl eframe::App for BlitzVoiceApp {
                         });
                     });
 
-                    ui.add_space(12.0);
+                    ui.add_space(9.0);
 
                     egui::Frame::none().fill(bg_card).stroke(egui::Stroke::new(1.0_f32, border_col)).rounding(10.0).inner_margin(16.0).show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -1169,16 +1474,59 @@ impl eframe::App for BlitzVoiceApp {
                         let active_txt = if self.config.active_profile.is_empty() { "Активно: Не определено".to_string() } else { format!("Активно: {}", self.config.active_profile) };
                         ui.label(egui::RichText::new(active_txt).size(18.0).strong().color(st_col));
                         ui.add_space(6.0);
-                        ui.label(egui::RichText::new("В настройках игры обязательно выключи «Национальную озвучку экипажа» и выбери русский язык.").size(12.0).color(text_muted));
+                        ui.label(egui::RichText::new("В настройках игры обязательно выключи «Национальную озвучку экипажа»").size(12.0).color(text_muted));
                     });
 
-                    ui.add_space(12.0);
+                    ui.add_space(9.0);
 
-                    egui::Frame::none().fill(bg_card).stroke(egui::Stroke::new(1.0_f32, border_col)).rounding(10.0).inner_margin(16.0).show(ui, |ui| {
+                    egui::Frame::none().fill(bg_card).stroke(egui::Stroke::new(1.0_f32, border_col)).rounding(10.0).inner_margin(14.0).show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.set_min_height(ui.available_height());
-                        ui.add_space(10.0);
-                                                let selected_item = self.selected_name.as_ref().and_then(|n| self.profiles.iter().find(|p| &p.name == n)).cloned();
+
+                            if self.ad_config.promo.enabled {
+                            let promo = self.ad_config.promo.clone();
+                            let p_accent = parse_hex_color(&promo.accent_hex);
+                            let banner_h = 84.0;
+                            let (b_rect, b_resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), banner_h), egui::Sense::click());
+                            if b_resp.clicked() {
+                                open_url(&promo.url);
+                            }
+
+                            ui.painter().rect_filled(b_rect, 9.0, p_accent.linear_multiply(0.22));
+                            if let Some(tex) = &self.promo_tex {
+                                paint_cover_texture(ui.painter(), tex, b_rect, 9.0, egui::Color32::WHITE);
+                            }
+                            ui.painter().rect_stroke(b_rect, 9.0, egui::Stroke::new(1.0, p_accent.linear_multiply(0.65)));
+
+                            let inner_rect = b_rect.shrink2(egui::vec2(12.0, 9.0));
+                            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(inner_rect), |ui| {
+                                ui.vertical(|ui| {
+                                    ui.spacing_mut().item_spacing.y = 6.0;
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        egui::Frame::none()
+                                            .fill(p_accent)
+                                            .rounding(4.0)
+                                            .inner_margin(egui::Margin::symmetric(6.0, 1.5))
+                                            .show(ui, |ui| {
+                                                ui.label(egui::RichText::new(&promo.badge).size(9.5).strong().color(egui::Color32::WHITE));
+                                            });
+                                            let go_btn = egui::Button::new(egui::RichText::new("Заказать →").size(11.0).strong().color(egui::Color32::WHITE))
+                                            .fill(p_accent)
+                                            .rounding(5.0)
+                                            .min_size(egui::vec2(78.0, 20.0));
+                                        if ui.add(go_btn).clicked() {
+                                            open_url(&promo.url);
+                                        }
+                                    });
+                                    ui.label(egui::RichText::new(&promo.title).size(13.0).strong().color(egui::Color32::WHITE));
+                                });
+                            });
+                            ui.add_space(9.0);
+                        }
+
+
+                        let selected_item = self.selected_name.as_ref().and_then(|n| self.profiles.iter().find(|p| &p.name == n)).cloned();
                         let is_already_active = selected_item
                             .as_ref()
                             .map(|it| self.config.active_profile.eq_ignore_ascii_case(&it.name))
@@ -1201,32 +1549,44 @@ impl eframe::App for BlitzVoiceApp {
                             on_accent_text
                         };
 
-                        let install_btn = egui::Button::new(egui::RichText::new(install_label).size(14.0).strong().color(btn_text_col))
+                        let install_btn = egui::Button::new(egui::RichText::new(install_label).size(13.5).strong().color(btn_text_col))
                             .fill(btn_fill)
                             .rounding(7.0)
-                            .min_size(egui::vec2(ui.available_width(), 46.0));
+                            .min_size(egui::vec2(ui.available_width(), 40.0));
                         if ui.add_enabled(!self.is_busy && selected_item.is_some() && !is_already_active, install_btn).clicked() {
                             if let Some(it) = selected_item {
                                 self.install_profile(it, ctx.clone());
                             }
                         }
 
-                        ui.add_space(8.0);
+                        ui.add_space(7.0);
                         let stock_btn = egui::Button::new(egui::RichText::new("↺ Вернуть оригинальную озвучку (Сток)").size(12.5).strong().color(text_main))
                             .fill(bg_elem)
                             .rounding(7.0)
-                            .min_size(egui::vec2(ui.available_width(), 38.0));
+                            .min_size(egui::vec2(ui.available_width(), 34.0));
                         if ui.add_enabled(!self.is_busy, stock_btn).clicked() {
                             self.restore_stock();
                         }
-                        ui.add_space(8.0);
-                        let launch_btn = egui::Button::new(egui::RichText::new("▶ Запустить Tanks Blitz").size(12.5).strong().color(text_main))
-                            .fill(bg_elem)
-                            .rounding(7.0)
-                            .min_size(egui::vec2(ui.available_width(), 38.0));
-                        if ui.add(launch_btn).clicked() {
-                            self.launch_game();
-                        }
+
+                        ui.add_space(7.0);
+                        ui.horizontal(|ui| {
+                            let half_w = (ui.available_width() - 8.0) * 0.5;
+                            let rev_btn = egui::Button::new(egui::RichText::new("⭐ Отзывы и прайс").size(12.5).strong().color(text_main))
+                                .fill(bg_elem)
+                                .rounding(7.0)
+                                .min_size(egui::vec2(half_w, 34.0));
+                            if ui.add(rev_btn).clicked() {
+                                open_url(&self.ad_config.reviews_url);
+                            }
+
+                            let launch_btn = egui::Button::new(egui::RichText::new("▶ Запустить Tanks Blitz").size(12.5).strong().color(text_main))
+                                .fill(bg_elem)
+                                .rounding(7.0)
+                                .min_size(egui::vec2(half_w, 34.0));
+                            if ui.add(launch_btn).clicked() {
+                                self.launch_game();
+                            }
+                        });
                     });
                 });
             });
@@ -1374,9 +1734,10 @@ fn load_app_icon() -> Option<egui::IconData> {
 
 fn setup_windows_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::empty();
+    // Основной мягкий шрифт Segoe UI
     if let Ok(segoe) = fs::read(r"C:\Windows\Fonts\segoeui.ttf") {
         let mut fd = egui::FontData::from_owned(segoe);
-        fd.tweak.scale = 1.03;
+        fd.tweak.scale = 1.0;
         fonts.font_data.insert("segoe".to_owned(), fd.into());
         fonts.families.entry(egui::FontFamily::Proportional).or_default().push("segoe".to_owned());
         fonts.families.entry(egui::FontFamily::Monospace).or_default().push("segoe".to_owned());
@@ -1386,14 +1747,20 @@ fn setup_windows_fonts(ctx: &egui::Context) {
         fonts.families.entry(egui::FontFamily::Proportional).or_default().push("sym".to_owned());
     }
     ctx.set_fonts(fonts);
+
+    // Чуть увеличиваем скругления и отступы кнопок глобально, чтобы UI выглядел мягче
+    let mut style = (*ctx.style()).clone();
+    style.spacing.button_padding = egui::vec2(10.0, 5.0);
+    style.visuals.widgets.inactive.rounding = egui::Rounding::same(8.0);
+    style.visuals.widgets.hovered.rounding = egui::Rounding::same(8.0);
+    style.visuals.widgets.active.rounding = egui::Rounding::same(8.0);
+    ctx.set_style(style);
 }
 
 fn open_url(url: &str) {
     let clean = url.trim();
     if !clean.is_empty() {
-        let _ = std::process::Command::new("explorer.exe")
-            .arg(clean)
-            .spawn();
+        let _ = open::that(clean);
     }
 }
 
@@ -1430,12 +1797,65 @@ fn download_with_progress(url: &str, tx: &Sender<BgEvent>, ctx: &egui::Context) 
     Ok(buf)
 }
 
+fn load_texture_from_bytes(ctx: &egui::Context, name: &str, bytes: &[u8]) -> Option<egui::TextureHandle> {
+    let img = image::load_from_memory(bytes).ok()?.into_rgba8();
+    let size = [img.width() as usize, img.height() as usize];
+    let color_image = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+    Some(ctx.load_texture(name, color_image, egui::TextureOptions::LINEAR))
+}
+
+fn paint_cover_texture(painter: &egui::Painter, tex: &egui::TextureHandle, rect: egui::Rect, rounding: f32, tint: egui::Color32) {
+    let tex_size = tex.size_vec2();
+    if tex_size.x <= 0.0 || tex_size.y <= 0.0 || rect.width() <= 0.0 || rect.height() <= 0.0 {
+        return;
+    }
+    let tex_aspect = tex_size.x / tex_size.y;
+    let rect_aspect = rect.width() / rect.height();
+    let uv = if tex_aspect > rect_aspect {
+        let scale = rect_aspect / tex_aspect;
+        let offset = (1.0 - scale) * 0.5;
+        egui::Rect::from_min_max(egui::pos2(offset, 0.0), egui::pos2(1.0 - offset, 1.0))
+    } else {
+        let scale = tex_aspect / rect_aspect;
+        let offset = (1.0 - scale) * 0.5;
+        egui::Rect::from_min_max(egui::pos2(0.0, offset), egui::pos2(1.0, 1.0 - offset))
+    };
+    let mut mesh = egui::Mesh::with_texture(tex.id());
+    mesh.add_rect_with_uv(rect, uv, tint);
+    painter.with_clip_rect(rect).add(egui::Shape::mesh(mesh));
+    let _ = rounding;
+}
+
+fn parse_yoomoney_percent(html: &str) -> Option<u8> {
+    // Ищем значения collectedAmount / targetAmount или value / max в разметке YooMoney
+    let extract_num = |key: &str| -> Option<f64> {
+        let idx = html.find(key)?;
+        let slice = &html[idx + key.len()..];
+        let digits: String = slice
+            .chars()
+            .skip_while(|c| !c.is_ascii_digit())
+            .take_while(|c| c.is_ascii_digit() || *c == '.' || *c == ',')
+            .map(|c| if c == ',' { '.' } else { c })
+            .collect();
+        digits.parse::<f64>().ok()
+    };
+
+    if let (Some(collected), Some(target)) = (
+        extract_num("\"collectedAmount\":").or_else(|| extract_num("\"amount\":")),
+        extract_num("\"targetAmount\":").or_else(|| extract_num("\"goal\":")),
+    ) {
+        if target > 0.0 {
+            return Some(((collected / target) * 100.0).round().clamp(0.0, 100.0) as u8);
+        }
+    }
+    None
+}
 
 fn main() -> eframe::Result<()> {
-    let mut viewport = egui::ViewportBuilder::default()
+        let mut viewport = egui::ViewportBuilder::default()
         .with_decorations(false)
-        .with_inner_size([860.0, 560.0])
-        .with_min_inner_size([780.0, 500.0]);
+        .with_inner_size([880.0, 655.0])
+        .with_min_inner_size([820.0, 635.0]);
     if let Some(icon) = load_app_icon() {
         viewport = viewport.with_icon(icon);
     }
