@@ -10,7 +10,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-const APP_VERSION: &str = "2.1";
+const APP_VERSION: &str = "2.2";
 const AD_CONFIG_URL: &str = "https://github.com/ipsoyob/blitz-voice-packs/raw/refs/heads/main/ad.json";
 const STATS_BANNER_BYTES: &[u8] = include_bytes!("../assets/stats_tank.png");
 const PROMO_BANNER_BYTES: &[u8] = include_bytes!("../assets/promo_collab.png");
@@ -19,13 +19,21 @@ const VERSION_URL: &str = "https://github.com/ipsoyob/blitz-voice-packs/raw/refs
 const APP_ICON_BYTES: &[u8] = include_bytes!("../assets/app.ico");
 const STOCK_RU_BYTES: &[u8] = include_bytes!("../assets/ru/voiceover_crew.bnk.dvpl");
 const STOCK_RU_OLD_BYTES: &[u8] = include_bytes!("../assets/common/ru_old/voiceover_crew.bnk.dvpl");
+const STOCK_EU_RU_BYTES: &[u8] = include_bytes!("../assets/eu/ru/voiceover_crew.bnk.dvpl");
+const STOCK_EU_EN_BYTES: &[u8] = include_bytes!("../assets/eu/en/voiceover_crew.bnk.dvpl");
+const RU_ICON_BYTES: &[u8] = include_bytes!("../assets/ru_icon.png");
+const EU_ICON_BYTES: &[u8] = include_bytes!("../assets/eu_icon.png");
 
 
 #[derive(Serialize, Deserialize, Clone, Default)]
 #[serde(rename_all = "PascalCase")]
 struct AppConfig {
+    #[serde(default = "default_region")]
+    region: String,
     #[serde(default)]
     game_data_path: String,
+    #[serde(default)]
+    game_data_path_eu: String,
     #[serde(default)]
     active_profile: String,
     #[serde(default)]
@@ -34,6 +42,10 @@ struct AppConfig {
     accent_color: String,
     #[serde(default)]
     is_light_theme: bool,
+}
+
+fn default_region() -> String {
+    "RU".to_string()
 }
 
 fn default_accent() -> String {
@@ -186,6 +198,12 @@ struct BlitzVoiceApp {
     play_duration: Duration,
     stats_tex: Option<egui::TextureHandle>,
     promo_tex: Option<egui::TextureHandle>,
+    ru_icon_tex: Option<egui::TextureHandle>,
+    eu_icon_tex: Option<egui::TextureHandle>,
+    scroll_to_selected: bool,
+    roulette_ticks_left: usize,
+    roulette_next_tick: Option<Instant>,
+    roulette_delay_ms: u64,
 }
 impl BlitzVoiceApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
@@ -203,7 +221,10 @@ impl BlitzVoiceApp {
         let _ = fs::create_dir_all(&custom_dir);
         let stats_tex = load_texture_from_bytes(&cc.egui_ctx, "stats_banner", STATS_BANNER_BYTES);
         let promo_tex = load_texture_from_bytes(&cc.egui_ctx, "promo_banner", PROMO_BANNER_BYTES);
+        let ru_icon_tex = load_texture_from_bytes(&cc.egui_ctx, "ru_icon", RU_ICON_BYTES);
+        let eu_icon_tex = load_texture_from_bytes(&cc.egui_ctx, "eu_icon", EU_ICON_BYTES);
         let config_path = base_dir.join("config.json");
+        
         let mut config: AppConfig = fs::read_to_string(&config_path)
             .ok()
             .and_then(|s| serde_json::from_str(&s).ok())
@@ -211,11 +232,21 @@ impl BlitzVoiceApp {
         if config.accent_color.is_empty() {
             config.accent_color = default_accent();
         }
+        
+        if config.region != "EU" {
+            config.region = "RU".to_string();
+        }
         if config.game_data_path.is_empty() || !Path::new(&config.game_data_path).exists() {
-            if let Some(found) = auto_detect_game_path() {
-                config.game_data_path = found;
+            if let Some(found_ru) = auto_detect_game_path_by_region(false) {
+                config.game_data_path = found_ru;
             }
         }
+        if config.game_data_path_eu.is_empty() || !Path::new(&config.game_data_path_eu).exists() {
+            if let Some(found_eu) = auto_detect_game_path_by_region(true) {
+                config.game_data_path_eu = found_eu;
+            }
+        }
+
         let (tx, rx) = mpsc::channel();
         let mut app = Self {
             base_dir,
@@ -251,9 +282,20 @@ impl BlitzVoiceApp {
             play_duration: Duration::from_secs(7),
             stats_tex,
             promo_tex,
+            ru_icon_tex,
+            eu_icon_tex,
+            scroll_to_selected: false,
+            roulette_ticks_left: 0,
+            roulette_next_tick: None,
+            roulette_delay_ms: 45,
 
         };
         app.save_config();
+        if let Ok(cached_json) = fs::read_to_string(app.profiles_root.join("packs_cache.json")) {
+            if let Ok(list) = serde_json::from_str::<Vec<RemotePackInfo>>(&cached_json) {
+                app.remote_packs = list;
+            }
+        }
         app.rebuild_profiles();
         app.fetch_remote_data();
         unsafe {
@@ -262,6 +304,26 @@ impl BlitzVoiceApp {
         }
         app
     }
+    fn is_eu(&self) -> bool {
+        self.config.region == "EU"
+    }
+
+    fn current_game_path(&self) -> &str {
+        if self.is_eu() {
+            &self.config.game_data_path_eu
+        } else {
+            &self.config.game_data_path
+        }
+    }
+
+    fn set_current_game_path(&mut self, path: String) {
+        if self.is_eu() {
+            self.config.game_data_path_eu = path;
+        } else {
+            self.config.game_data_path = path;
+        }
+    }
+
 
     fn save_config(&self) {
         if let Ok(json) = serde_json::to_string_pretty(&self.config) {
@@ -270,16 +332,25 @@ impl BlitzVoiceApp {
     }
 
     fn fetch_remote_data(&self) {
+        
         let tx1 = self.tx.clone();
+        let cache_path = self.profiles_root.join("packs_cache.json");
         thread::spawn(move || {
             let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
             let url = format!("{}?t={}", MANIFEST_URL, ts);
-            let res = reqwest::blocking::get(&url)
-                .and_then(|r| r.error_for_status())
-                .and_then(|r| r.json::<Vec<RemotePackInfo>>())
-                .map_err(|e| e.to_string());
+            let res: Result<Vec<RemotePackInfo>, String> = (|| {
+                let txt = reqwest::blocking::get(&url)
+                    .and_then(|r| r.error_for_status())
+                    .map_err(|e| e.to_string())?
+                    .text()
+                    .map_err(|e| e.to_string())?;
+                let list: Vec<RemotePackInfo> = serde_json::from_str(&txt).map_err(|e| e.to_string())?;
+                let _ = fs::write(&cache_path, &txt);
+                Ok(list)
+            })();
             let _ = tx1.send(BgEvent::PacksLoaded(res));
         });
+
         let tx2 = self.tx.clone();
         thread::spawn(move || {
             let ts = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
@@ -402,37 +473,50 @@ impl BlitzVoiceApp {
                 .then_with(|| b.is_downloaded.cmp(&a.is_downloaded))
                 .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
         });
-        if !self.config.game_data_path.is_empty() {
-            let wwise = Path::new(&self.config.game_data_path).join("WwiseSound");
+                let cur_path = self.current_game_path().to_string();
+        if !cur_path.is_empty() {
+            let wwise = Path::new(&cur_path).join("WwiseSound");
             let game_files = [
                 wwise.join("common").join("ru").join("voiceover_crew.bnk.dvpl"),
                 wwise.join("ru").join("voiceover_crew.bnk.dvpl"),
+                wwise.join("common").join("en").join("voiceover_crew.bnk.dvpl"),
+                wwise.join("en").join("voiceover_crew.bnk.dvpl"),
                 wwise.join("common").join("ru_old").join("voiceover_crew.bnk.dvpl"),
             ];
             if let Some(active_file) = game_files.iter().find(|p| p.exists()) {
                 let game_hash = compute_sha256(active_file);
-                if game_hash == hash_bytes(STOCK_RU_BYTES) || game_hash == hash_bytes(STOCK_RU_OLD_BYTES) {
+                if game_hash == hash_bytes(STOCK_RU_BYTES)
+                || game_hash == hash_bytes(STOCK_RU_OLD_BYTES)
+                || game_hash == hash_bytes(STOCK_EU_RU_BYTES)
+                || game_hash == hash_bytes(STOCK_EU_EN_BYTES)
+                {
+
                     self.config.active_profile = "Оригинальная озвучка".to_string();
                 } else if let Some(found) = list.iter().find(|p| !p.sha256.is_empty() && p.sha256 == game_hash) {
                     self.config.active_profile = found.name.clone();
                 } else {
                     self.config.active_profile = "Неизвестная (сторонний мод)".to_string();
                 }
+            } else {
+                self.config.active_profile = "Оригинальная озвучка".to_string();
             }
+        } else {
+            self.config.active_profile = String::new();
         }
         self.profiles = list;
     }
 
     fn install_profile(&mut self, item: VoiceProfileItem, ctx: egui::Context) {
-        if self.config.game_data_path.is_empty() || !Path::new(&self.config.game_data_path).join("WwiseSound").exists() {
-            self.set_status("Сначала укажи папку Data игры через кнопку «Обзор...»!", true);
+        let cur_path = self.current_game_path().to_string();
+        if cur_path.is_empty() || !Path::new(&cur_path).join("WwiseSound").exists() {
+            self.set_status(&format!("Сначала укажи папку Data {} через кнопку «Обзор...»!", self.config.region), true);
             return;
         }
         self.is_busy = true;
         self.download_progress = Some(0.0);
-        self.set_status(&format!("Устанавливаю «{}»...", item.name), false);
+        self.set_status(&format!("Устанавливаю «{}» ({})...", item.name, self.config.region), false);
         let tx = self.tx.clone();
-        let game_data = PathBuf::from(&self.config.game_data_path);
+        let game_data = PathBuf::from(&cur_path);
         thread::spawn(move || {
             let res = (|| -> Result<String, String> {
                 let dest_dvpl = item.folder_path.join("voiceover_crew.bnk.dvpl");
@@ -450,6 +534,8 @@ impl BlitzVoiceApp {
                     wwise.join("ru").join("voiceover_crew.bnk.dvpl"),
                     wwise.join("common").join("ru").join("voiceover_crew.bnk.dvpl"),
                     wwise.join("common").join("ru_old").join("voiceover_crew.bnk.dvpl"),
+                    wwise.join("en").join("voiceover_crew.bnk.dvpl"),
+                    wwise.join("common").join("en").join("voiceover_crew.bnk.dvpl"),
                 ];
                 let mut copied = 0;
                 for dst in &targets {
@@ -461,25 +547,37 @@ impl BlitzVoiceApp {
                     }
                 }
                 if copied == 0 {
-                    return Err("Не найдены папки ru / common\\ru в WwiseSound!".to_string());
+                    return Err("Не найдены папки ru / en в WwiseSound!".to_string());
                 }
                 Ok(item.name)
             })();
             let _ = tx.send(BgEvent::InstallFinished(res));
         });
-    }
+    }   
 
     fn restore_stock(&mut self) {
-        if self.config.game_data_path.is_empty() || !Path::new(&self.config.game_data_path).join("WwiseSound").exists() {
+        let cur_path = self.current_game_path().to_string();
+        if cur_path.is_empty() || !Path::new(&cur_path).join("WwiseSound").exists() {
             self.set_status("Сначала укажи папку Data игры!", true);
             return;
         }
-        let wwise = Path::new(&self.config.game_data_path).join("WwiseSound");
-        let pairs: [(PathBuf, &[u8]); 3] = [
-            (wwise.join("ru").join("voiceover_crew.bnk.dvpl"), STOCK_RU_BYTES),
-            (wwise.join("common").join("ru").join("voiceover_crew.bnk.dvpl"), STOCK_RU_BYTES),
-            (wwise.join("common").join("ru_old").join("voiceover_crew.bnk.dvpl"), STOCK_RU_OLD_BYTES),
-        ];
+        let wwise = Path::new(&cur_path).join("WwiseSound");
+        let pairs: Vec<(PathBuf, &[u8])> = if self.is_eu() {
+            vec![
+                (wwise.join("ru").join("voiceover_crew.bnk.dvpl"), STOCK_EU_RU_BYTES),
+                (wwise.join("common").join("ru").join("voiceover_crew.bnk.dvpl"), STOCK_EU_RU_BYTES),
+                (wwise.join("en").join("voiceover_crew.bnk.dvpl"), STOCK_EU_EN_BYTES),
+                (wwise.join("common").join("en").join("voiceover_crew.bnk.dvpl"), STOCK_EU_EN_BYTES),
+            ]
+        } else {
+            vec![
+                (wwise.join("ru").join("voiceover_crew.bnk.dvpl"), STOCK_RU_BYTES),
+                (wwise.join("common").join("ru").join("voiceover_crew.bnk.dvpl"), STOCK_RU_BYTES),
+                (wwise.join("common").join("ru_old").join("voiceover_crew.bnk.dvpl"), STOCK_RU_OLD_BYTES),
+                (wwise.join("en").join("voiceover_crew.bnk.dvpl"), STOCK_RU_BYTES),
+                (wwise.join("common").join("en").join("voiceover_crew.bnk.dvpl"), STOCK_RU_BYTES),
+            ]
+        };
         let mut ok_count = 0;
         for (dst, data) in &pairs {
             if let Some(parent) = dst.parent() {
@@ -491,11 +589,13 @@ impl BlitzVoiceApp {
         if ok_count > 0 {
             self.config.active_profile = "Оригинальная озвучка".to_string();
             self.save_config();
-            self.set_status("Оригинальная озвучка (Сток) успешно восстановлена!", false);
+            self.set_status(&format!("Оригинальная озвучка ({}) успешно восстановлена!", self.config.region), false);
         } else {
             self.set_status("Ошибка записи в WwiseSound (закрой игру перед откатом)", true);
         }
     }
+
+
     fn import_custom_mod(&mut self) {
         if let Some(file) = rfd::FileDialog::new()
             .add_filter("Озвучка Tanks Blitz", &["dvpl"])
@@ -529,11 +629,12 @@ impl BlitzVoiceApp {
     }
 
     fn launch_game(&mut self) {
-        if self.config.game_data_path.is_empty() {
+        let cur_path = self.current_game_path().to_string();
+        if cur_path.is_empty() {
             self.set_status("Сначала укажи папку Data игры!", true);
             return;
         }
-        let data_path = Path::new(&self.config.game_data_path);
+        let data_path = Path::new(&cur_path);
         if let Some(game_root) = data_path.parent() {
             for exe_name in ["TanksBlitz.exe", "wotblitz.exe"] {
                 let candidate = game_root.join(exe_name);
@@ -543,8 +644,9 @@ impl BlitzVoiceApp {
                 }
             }
         }
-        self.set_status("Не удалось найти TanksBlitz.exe рядом с папкой Data", true);
+        self.set_status("Не удалось найти exe игры рядом с папкой Data", true);
     }
+
 
     fn toggle_preview(&mut self, item: &VoiceProfileItem, ctx: egui::Context) {
         if let Some(sink) = self.audio_sink.take() {
@@ -638,6 +740,20 @@ impl BlitzVoiceApp {
             ctx.request_repaint();
         });
     }
+    
+    fn pick_random_profile(&mut self) {
+        let count = self.profiles.iter()
+            .filter(|p| if self.active_tab == 1 { p.is_for_blitz } else { !p.is_for_blitz })
+            .count();
+        if count < 2 {
+            return;
+        }
+        self.roulette_ticks_left = 14;
+        self.roulette_delay_ms = 40;
+        self.roulette_next_tick = Some(Instant::now());
+        self.set_status("🎲 Крутим рулетку озвучек...", false);
+    }
+
 
     fn set_status(&mut self, text: &str, is_err: bool) {
         self.status_text = text.to_string();
@@ -731,6 +847,42 @@ impl eframe::App for BlitzVoiceApp {
                 ctx.request_repaint_after(Duration::from_millis(80));
             }
         }
+        
+        if self.roulette_ticks_left > 0 {
+            ctx.request_repaint_after(Duration::from_millis(16));
+            if let Some(next_t) = self.roulette_next_tick {
+                if Instant::now() >= next_t {
+                    let pool: Vec<VoiceProfileItem> = self.profiles.iter()
+                        .filter(|p| if self.active_tab == 1 { p.is_for_blitz } else { !p.is_for_blitz })
+                        .filter(|p| self.selected_name.as_deref() != Some(&p.name))
+                        .cloned()
+                        .collect();
+
+                    if !pool.is_empty() {
+                        let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().subsec_nanos() as usize;
+                        let chosen = pool[nanos % pool.len()].clone();
+                        self.selected_name = Some(chosen.name.clone());
+                        self.scroll_to_selected = true;
+                        self.roulette_ticks_left -= 1;
+
+                        if self.roulette_ticks_left == 0 {
+                            self.roulette_next_tick = None;
+                            self.set_status(&format!("🎲 Выпала озвучка: «{}»!", chosen.name), false);
+                            if !chosen.preview_url.is_empty() {
+                                self.toggle_preview(&chosen, ctx.clone());
+                            }
+                        } else {
+                            self.roulette_delay_ms = (self.roulette_delay_ms as f32 * 1.18) as u64;
+                            self.roulette_next_tick = Some(Instant::now() + Duration::from_millis(self.roulette_delay_ms));
+                            self.set_status(&format!("🎲 Выбираем: {}...", chosen.name), false);
+                        }
+                    } else {
+                        self.roulette_ticks_left = 0;
+                    }
+                }
+            }
+        }
+
 
 
         let accent = parse_hex_color(&self.config.accent_color);
@@ -1157,9 +1309,6 @@ impl eframe::App for BlitzVoiceApp {
                         ui.painter().rect_filled(stats_rect, 8.0, bg_elem);
                         if let Some(tex) = &self.stats_tex {
                             paint_cover_texture(ui.painter(), tex, stats_rect, 8.0, egui::Color32::WHITE);
-                            if light {
-                                ui.painter().rect_filled(stats_rect, 8.0, egui::Color32::from_rgba_unmultiplied(18, 20, 26, 175));
-                            }
                         }
                         ui.painter().rect_stroke(stats_rect, 8.0, egui::Stroke::new(1.0, border_col));
 
@@ -1203,15 +1352,30 @@ impl eframe::App for BlitzVoiceApp {
                                 self.active_tab = 1;
                             }
                         });
+
                         ui.add_space(8.0);
-                        
-                                                ui.add_space(8.0);
-                        egui::Frame::none().fill(bg_elem).rounding(8.0).inner_margin(egui::Margin::symmetric(10.0, 6.0)).show(ui, |ui| {
+                        egui::Frame::none().fill(bg_elem).rounding(8.0).inner_margin(egui::Margin::symmetric(10.0, 5.0)).show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.label(egui::RichText::new("🔍").color(text_muted));
-                                ui.add(egui::TextEdit::singleline(&mut self.search_query).frame(false).hint_text("Поиск озвучки...").desired_width(f32::INFINITY));
+                                let search_w = (ui.available_width() - 94.0).max(60.0);
+                                ui.add(egui::TextEdit::singleline(&mut self.search_query).frame(false).hint_text("Поиск озвучки...").desired_width(search_w));
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    let rnd_btn = egui::Button::new(egui::RichText::new("🎲 Рандом").size(11.5).strong().color(accent))
+                                        .fill(accent.linear_multiply(0.16))
+                                        .stroke(egui::Stroke::new(1.0, accent))
+                                        .rounding(6.0)
+                                        .min_size(egui::vec2(82.0, 22.0));
+                                    if ui.add_enabled(self.roulette_ticks_left == 0, rnd_btn)
+                                        .on_hover_text("Запустить рулетку случайной озвучки")
+                                        .clicked()
+                                    {
+                                        self.pick_random_profile();
+                                    }
+                                });
                             });
+
                         });
+
 
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
@@ -1273,7 +1437,7 @@ impl eframe::App for BlitzVoiceApp {
                                 let is_fav = self.config.favorites.iter().any(|f| f.eq_ignore_ascii_case(&item.name));
                                 let item_stroke = if is_sel { egui::Stroke::new(1.5, accent) } else { egui::Stroke::new(1.0, border_col) };
                                 let item_fill = if light { egui::Color32::from_rgb(243, 244, 246) } else { egui::Color32::from_rgb(34, 38, 48) };
-                                egui::Frame::none().fill(item_fill).stroke(item_stroke).rounding(8.0).inner_margin(egui::Margin::symmetric(8.0, 6.0)).show(ui, |ui| {
+                                let frame_resp = egui::Frame::none().fill(item_fill).stroke(item_stroke).rounding(8.0).inner_margin(egui::Margin::symmetric(8.0, 6.0)).show(ui, |ui| {
                                     ui.horizontal(|ui| {
                                         let badge_txt = if item.is_for_blitz {
                                             if item.is_downloaded { "FORBLITZ ✓" } else { "FORBLITZ" }
@@ -1312,6 +1476,7 @@ impl eframe::App for BlitzVoiceApp {
                                             .show(ui, |ui| {
                                                 ui.label(egui::RichText::new(badge_txt).size(9.0).strong().color(badge_text_col));
                                             });
+                                        
 
                                         ui.add_space(4.0);
                                         let mut right_icons_w = 26.0;
@@ -1375,6 +1540,10 @@ impl eframe::App for BlitzVoiceApp {
                                         });
                                     });
                                 });
+                                if is_sel && self.scroll_to_selected {
+                                    frame_resp.response.scroll_to_me(Some(egui::Align::Center));
+                                    self.scroll_to_selected = false;
+                                }
                                 ui.add_space(4.0);
                             }
                         });
@@ -1434,10 +1603,68 @@ impl eframe::App for BlitzVoiceApp {
                         |ui| {
                         egui::Frame::none().fill(bg_card).stroke(egui::Stroke::new(1.0_f32, border_col)).rounding(10.0).inner_margin(14.0).show(ui, |ui| {
                         ui.set_width(ui.available_width());
-                        ui.label(egui::RichText::new("ПАПКА ИГРЫ (TANKS BLITZ / WOT BLITZ)").size(11.0).strong().color(text_muted));
+                        ui.horizontal(|ui| {
+                            let lbl = if self.is_eu() { "ПАПКА ИГРЫ • WOT BLITZ (EU)" } else { "ПАПКА ИГРЫ • TANKS BLITZ (RU)" };
+                            ui.label(egui::RichText::new(lbl).size(11.0).strong().color(text_muted));
+
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let eu_active = self.is_eu();
+
+                                // Кнопка EU с картинкой
+                                let (eu_rect, eu_resp) = ui.allocate_exact_size(egui::vec2(56.0, 24.0), egui::Sense::click());
+                                ui.painter().rect_filled(eu_rect, 6.0, if eu_active { accent } else { bg_elem });
+                                if !eu_active {
+                                    ui.painter().rect_stroke(eu_rect, 6.0, egui::Stroke::new(1.0, border_col));
+                                }
+                                if let Some(tex) = &self.eu_icon_tex {
+                                    let icon_rect = egui::Rect::from_min_size(eu_rect.min + egui::vec2(5.0, 4.0), egui::vec2(16.0, 16.0));
+                                    paint_cover_texture(ui.painter(), tex, icon_rect, 3.0, egui::Color32::WHITE);
+                                }
+                                ui.painter().text(
+                                    eu_rect.min + egui::vec2(26.0, 12.0),
+                                    egui::Align2::LEFT_CENTER,
+                                    "EU",
+                                    egui::FontId::proportional(11.0),
+                                    if eu_active { on_accent_text } else { text_muted },
+                                );
+                                if eu_resp.on_hover_text("WoT Blitz (EU / Steam)").clicked() && !eu_active {
+                                    self.config.region = "EU".to_string();
+                                    self.save_config();
+                                    self.rebuild_profiles();
+                                    self.set_status("Регион переключён на EU (WoT Blitz).", false);
+                                }
+
+                                // Кнопка RU с картинкой
+                                let (ru_rect, ru_resp) = ui.allocate_exact_size(egui::vec2(56.0, 24.0), egui::Sense::click());
+                                ui.painter().rect_filled(ru_rect, 6.0, if !eu_active { accent } else { bg_elem });
+                                if eu_active {
+                                    ui.painter().rect_stroke(ru_rect, 6.0, egui::Stroke::new(1.0, border_col));
+                                }
+                                if let Some(tex) = &self.ru_icon_tex {
+                                    let icon_rect = egui::Rect::from_min_size(ru_rect.min + egui::vec2(5.0, 4.0), egui::vec2(16.0, 16.0));
+                                    paint_cover_texture(ui.painter(), tex, icon_rect, 3.0, egui::Color32::WHITE);
+                                }
+                                ui.painter().text(
+                                    ru_rect.min + egui::vec2(26.0, 12.0),
+                                    egui::Align2::LEFT_CENTER,
+                                    "RU",
+                                    egui::FontId::proportional(11.0),
+                                    if !eu_active { on_accent_text } else { text_muted },
+                                );
+                                if ru_resp.on_hover_text("Tanks Blitz (RU / Lesta)").clicked() && eu_active {
+                                    self.config.region = "RU".to_string();
+                                    self.save_config();
+                                    self.rebuild_profiles();
+                                    self.set_status("Регион переключён на RU (Tanks Blitz).", false);
+                                }
+                            });
+                        });
+
                         ui.add_space(8.0);
                         ui.horizontal(|ui| {
-                            let path_str = if self.config.game_data_path.is_empty() { "Не найдена — нажми «Обзор...»" } else { &self.config.game_data_path };
+                            let cur_p = self.current_game_path().to_string();
+                            let path_str = if cur_p.is_empty() { "Не найдена — нажми «Обзор...»" } else { &cur_p };
                             let path_w = (ui.available_width() - 92.0).max(80.0);
                             ui.allocate_ui_with_layout(egui::vec2(path_w, 32.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
                                 ui.add(egui::Label::new(egui::RichText::new(path_str).size(12.5).color(text_main)).truncate());
@@ -1447,10 +1674,10 @@ impl eframe::App for BlitzVoiceApp {
                                     if let Some(dir) = rfd::FileDialog::new().pick_folder() {
                                         let data_dir = if dir.join("Data").join("WwiseSound").exists() { dir.join("Data") } else { dir };
                                         if data_dir.join("WwiseSound").exists() {
-                                            self.config.game_data_path = data_dir.to_string_lossy().to_string();
+                                            self.set_current_game_path(data_dir.to_string_lossy().to_string());
                                             self.save_config();
                                             self.rebuild_profiles();
-                                            self.set_status("Папка игры успешно привязана.", false);
+                                            self.set_status(&format!("Папка игры ({}) успешно привязана.", self.config.region), false);
                                         } else {
                                             self.set_status("Ошибка: внутри выбранной папки не найдена папка WwiseSound!", true);
                                         }
@@ -1459,6 +1686,7 @@ impl eframe::App for BlitzVoiceApp {
                             });
                         });
                     });
+
 
                     ui.add_space(9.0);
 
@@ -1578,8 +1806,8 @@ impl eframe::App for BlitzVoiceApp {
                             if ui.add(rev_btn).clicked() {
                                 open_url(&self.ad_config.reviews_url);
                             }
-
-                            let launch_btn = egui::Button::new(egui::RichText::new("▶ Запустить Tanks Blitz").size(12.5).strong().color(text_main))
+                            let launch_txt = if self.is_eu() { "▶ Запустить WoT Blitz" } else { "▶ Запустить Tanks Blitz" };
+                            let launch_btn = egui::Button::new(egui::RichText::new(launch_txt).size(12.5).strong().color(text_main))
                                 .fill(bg_elem)
                                 .rounding(7.0)
                                 .min_size(egui::vec2(half_w, 34.0));
@@ -1648,20 +1876,27 @@ fn is_newer_version(remote: &str, local: &str) -> bool {
     parse(remote) > parse(local)
 }
 
-fn auto_detect_game_path() -> Option<String> {
+fn auto_detect_game_path_by_region(want_eu: bool) -> Option<String> {
+    let matches_region = |p: &Path| -> bool {
+        let s = p.to_string_lossy().to_lowercase();
+        let is_eu_path = s.contains("wot blitz") || s.contains("wotblitz") || s.contains("world of tanks blitz") || s.contains("wargaming");
+        if want_eu { is_eu_path } else { !is_eu_path }
+    };
+
     let check_root = |root: &Path| -> Option<String> {
         let data = if root.file_name().and_then(|n| n.to_str()).map(|s| s.eq_ignore_ascii_case("Data")).unwrap_or(false) {
             root.to_path_buf()
         } else {
             root.join("Data")
         };
-        if data.join("WwiseSound").exists() {
+        if data.join("WwiseSound").exists() && matches_region(&data) {
             Some(data.to_string_lossy().to_string())
         } else {
             None
         }
     };
 
+    // 1. Поиск в реестре Windows (Steam, Wargaming Game Center, Lesta Game Center)
     let reg_roots = [
         (winreg::enums::HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Uninstall"),
         (winreg::enums::HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"),
@@ -1671,11 +1906,10 @@ fn auto_detect_game_path() -> Option<String> {
         if let Ok(key) = winreg::RegKey::predef(hive).open_subkey(subkey) {
             for sub in key.enum_keys().flatten() {
                 if let Ok(sk) = key.open_subkey(&sub) {
-                    let raw_name: String = sk.get_value("DisplayName").unwrap_or_default();
-                    let name = raw_name.to_lowercase();
+                    let name: String = sk.get_value("DisplayName").unwrap_or_default();
                     let loc: String = sk.get_value("InstallLocation").unwrap_or_default();
                     let icon: String = sk.get_value("DisplayIcon").unwrap_or_default();
-                    if name.contains("blitz") || loc.to_lowercase().contains("blitz") || icon.to_lowercase().contains("blitz") {
+                    if name.to_lowercase().contains("blitz") || loc.to_lowercase().contains("blitz") {
                         if !loc.is_empty() {
                             if let Some(found) = check_root(Path::new(loc.trim_matches('"'))) {
                                 return Some(found);
@@ -1695,32 +1929,45 @@ fn auto_detect_game_path() -> Option<String> {
         }
     }
 
+    // 2. Поиск по всем дискам C:\ .. Z:\
     for letter in b'C'..=b'Z' {
         let drive = format!("{}:\\", letter as char);
         let drive_path = Path::new(&drive);
         if !drive_path.exists() {
             continue;
         }
-        for folder in ["Tanks_Blitz", "Tanks Blitz", "WoT Blitz", "Wargaming.net\\WoT Blitz", "Lesta\\Tanks Blitz", "Games\\Tanks_Blitz", "Games\\Tanks Blitz", "Games\\WoT Blitz", "Program Files (x86)\\Steam\\steamapps\\common\\Tanks Blitz", "SteamLibrary\\steamapps\\common\\Tanks Blitz"] {
+        let folders: &[&str] = if want_eu {
+            &[
+                "WoT Blitz",
+                "World of Tanks Blitz",
+                "Wargaming.net\\WoT Blitz",
+                "Games\\WoT Blitz",
+                "Games\\World of Tanks Blitz",
+                "Program Files (x86)\\Steam\\steamapps\\common\\World of Tanks Blitz",
+                "SteamLibrary\\steamapps\\common\\World of Tanks Blitz",
+                "Steam\\steamapps\\common\\World of Tanks Blitz",
+            ]
+        } else {
+            &[
+                "Tanks_Blitz",
+                "Tanks Blitz",
+                "Lesta\\Tanks Blitz",
+                "Games\\Tanks_Blitz",
+                "Games\\Tanks Blitz",
+                "Program Files (x86)\\Steam\\steamapps\\common\\Tanks Blitz",
+                "SteamLibrary\\steamapps\\common\\Tanks Blitz",
+                "Steam\\steamapps\\common\\Tanks Blitz",
+            ]
+        };
+        for folder in folders {
             if let Some(found) = check_root(&drive_path.join(folder)) {
                 return Some(found);
-            }
-        }
-        for base in [drive_path.to_path_buf(), drive_path.join("Games"), drive_path.join("Lesta"), drive_path.join("SteamLibrary").join("steamapps").join("common")] {
-            if let Ok(entries) = fs::read_dir(&base) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p.is_dir() {
-                        if let Some(found) = check_root(&p) {
-                            return Some(found);
-                        }
-                    }
-                }
             }
         }
     }
     None
 }
+
 
 fn load_app_icon() -> Option<egui::IconData> {
     let img = image::load_from_memory(APP_ICON_BYTES).ok()?.into_rgba8();
