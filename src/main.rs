@@ -236,15 +236,31 @@ impl BlitzVoiceApp {
         if config.region != "EU" {
             config.region = "RU".to_string();
         }
-        if config.game_data_path.is_empty() || !Path::new(&config.game_data_path).exists() {
-            if let Some(found_ru) = auto_detect_game_path_by_region(false) {
-                config.game_data_path = found_ru;
+
+        let looks_like_eu = |p: &str| -> bool {
+            let s = p.to_lowercase();
+            s.contains("wot blitz") || s.contains("wotblitz") || s.contains("world of tanks blitz") || s.contains("wargaming")
+        };
+
+        if !config.game_data_path.is_empty() && looks_like_eu(&config.game_data_path) {
+            if config.game_data_path_eu.is_empty() {
+                config.game_data_path_eu = config.game_data_path.clone();
             }
+            config.game_data_path.clear();
+        }
+
+        if !config.game_data_path_eu.is_empty() && !looks_like_eu(&config.game_data_path_eu) {
+            if config.game_data_path.is_empty() {
+                config.game_data_path = config.game_data_path_eu.clone();
+            }
+            config.game_data_path_eu.clear();
+        }
+
+        if config.game_data_path.is_empty() || !Path::new(&config.game_data_path).exists() {
+            config.game_data_path = auto_detect_game_path_by_region(false).unwrap_or_default();
         }
         if config.game_data_path_eu.is_empty() || !Path::new(&config.game_data_path_eu).exists() {
-            if let Some(found_eu) = auto_detect_game_path_by_region(true) {
-                config.game_data_path_eu = found_eu;
-            }
+            config.game_data_path_eu = auto_detect_game_path_by_region(true).unwrap_or_default();
         }
 
         let (tx, rx) = mpsc::channel();
@@ -1223,7 +1239,7 @@ impl eframe::App for BlitzVoiceApp {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 8.0;
 
-                        egui::Frame::none()
+                            egui::Frame::none()
                             .fill(bg_elem)
                             .stroke(egui::Stroke::new(1.0, border_col))
                             .rounding(6.0)
@@ -1231,10 +1247,16 @@ impl eframe::App for BlitzVoiceApp {
                             .show(ui, |ui| {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 4.0;
-                                    ui.label(egui::RichText::new("●").size(10.0).color(egui::Color32::from_rgb(16, 185, 129)));
-                                    ui.label(egui::RichText::new(format!("v{} • Актуально", APP_VERSION)).size(11.0).color(text_muted));
+                                    if let Some(ref upd) = self.update_info {
+                                        ui.label(egui::RichText::new("↑").size(10.5).strong().color(accent));
+                                        ui.label(egui::RichText::new(format!("v{} • Доступно обновление", upd.version)).size(11.0).strong().color(accent));
+                                    } else {
+                                        ui.label(egui::RichText::new("●").size(10.0).color(egui::Color32::from_rgb(16, 185, 129)));
+                                        ui.label(egui::RichText::new(format!("v{} • Актуально", APP_VERSION)).size(11.0).color(text_muted));
+                                    }
                                 });
                             });
+
 
                         let share_btn = egui::Button::new(egui::RichText::new("🔗 Поделиться с другом").size(11.5).color(text_main))
                             .fill(bg_elem)
