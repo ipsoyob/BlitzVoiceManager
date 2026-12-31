@@ -1761,10 +1761,11 @@ impl eframe::App for BlitzVoiceApp {
                                             .show(ui, |ui| {
                                                 ui.label(egui::RichText::new(&promo.badge).size(9.5).strong().color(egui::Color32::WHITE));
                                             });
-                                            let go_btn = egui::Button::new(egui::RichText::new("Заказать →").size(11.0).strong().color(egui::Color32::WHITE))
+                                            let go_btn = egui::Button::new(egui::RichText::new(&promo.btn_text).size(11.0).strong().color(egui::Color32::WHITE))
                                             .fill(p_accent)
                                             .rounding(5.0)
                                             .min_size(egui::vec2(78.0, 20.0));
+
                                         if ui.add(go_btn).clicked() {
                                             open_url(&promo.url);
                                         }
